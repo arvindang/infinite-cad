@@ -81,7 +81,8 @@ controls.enableDamping = true;
 controls.dampingFactor = 0.15;
 controls.screenSpacePanning = true;
 controls.zoomToCursor = true;
-scene.add(new THREE.HemisphereLight(0xffffff, 0x8a8a90, 1.4));
+const hemi = new THREE.HemisphereLight(0xffffff, 0x8a8a90, 1.4);
+scene.add(hemi);
 const headlight = new THREE.DirectionalLight(0xffffff, 1.6);
 headlight.position.set(0.4, 0.6, 1); // follows the camera: whatever you look at is lit
 camera.add(headlight);
@@ -89,25 +90,26 @@ scene.add(persp, ortho);
 const material = new THREE.MeshStandardMaterial({
   vertexColors: true, roughness: 0.85, metalness: 0,
   polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1, // lines sit on top
+  clipShadows: true, // in Realistic, the half a section removes casts no shadow
 });
 const edgeMaterial = new THREE.LineBasicMaterial({ transparent: true, opacity: 0.55 });
 const clipped: THREE.Material[] = [material, edgeMaterial];
 const section = new Section(scene, clipped);
 // Parts with an appearance get a material per metalness/roughness (color stays in the vertex
-// colors, so highlights work the same) and a studio environment to reflect: metal needs one.
-let studioEnv: THREE.Texture | null = null;
+// colors, so highlights work the same) and a room to reflect: metal needs one.
+let roomEnv: THREE.Texture | null = null;
+const roomEnvironment = () => (roomEnv ??= new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture);
 const lookMaterials = new Map<string, THREE.MeshStandardMaterial>();
 function materialFor(look: Look | null): THREE.Material {
   if (!look) return material;
   const key = `${look.metalness}/${look.roughness}`;
   let m = lookMaterials.get(key);
   if (!m) {
-    studioEnv ??= new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
     m = material.clone();
     m.metalness = look.metalness;
     m.roughness = look.roughness;
-    m.envMap = studioEnv;
-    m.envMapIntensity = 0.6;
+    m.envMap = roomEnvironment();
+    m.envMapIntensity = realistic ? 0.8 : 0.6;
     lookMaterials.set(key, m);
     clipped.push(m);
   }
@@ -116,6 +118,57 @@ function materialFor(look: Look | null): THREE.Material {
 const bodyMaterials = () => [material, ...lookMaterials.values()];
 section.setColors(pal().body, pal().edge);
 let grid: THREE.GridHelper | null = null;
+
+// ---------- realistic ----------
+// Tone mapping, the room on every material, a soft key light fixed above the model that casts
+// shadows onto a ground plane and the parts, and no feature lines or grid. Picking, highlights,
+// section and measure work the same. A display preference, like the theme.
+let realistic = false;
+renderer.shadowMap.type = THREE.PCFShadowMap;
+const keyLight = new THREE.DirectionalLight(0xffffff, 1.1);
+keyLight.castShadow = true;
+keyLight.shadow.mapSize.set(2048, 2048);
+keyLight.shadow.radius = 6; // PCF samples a disk this many texels wide: soft edges
+keyLight.visible = false;
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShadowMaterial({ opacity: theme === "dark" ? 0.45 : 0.18 }));
+ground.receiveShadow = true;
+ground.raycast = () => {};
+ground.visible = false;
+scene.add(keyLight, keyLight.target, ground);
+const KEY_DIR = new THREE.Vector3(-0.35, -0.55, 1.6).normalize(); // from above, front left
+function placeKeyLight(box: THREE.Box3) {
+  const center = box.getCenter(new THREE.Vector3());
+  const r = Math.max(box.getSize(new THREE.Vector3()).length() / 2, 10);
+  keyLight.target.position.copy(center);
+  keyLight.position.copy(center).addScaledVector(KEY_DIR, r * 4);
+  const cam = keyLight.shadow.camera;
+  cam.left = cam.bottom = -r * 1.6;
+  cam.right = cam.top = r * 1.6;
+  cam.near = r;
+  cam.far = r * 7;
+  cam.updateProjectionMatrix();
+  keyLight.shadow.normalBias = r * 0.004;
+  ground.scale.setScalar(r * 12);
+  ground.position.set(center.x, center.y, box.min.z - 0.01);
+}
+function setRealistic(on: boolean) {
+  realistic = on;
+  prefs.set("realistic", on);
+  renderer.toneMapping = on ? THREE.NeutralToneMapping : THREE.NoToneMapping;
+  renderer.shadowMap.enabled = on;
+  scene.environment = on ? roomEnvironment() : null;
+  scene.environmentIntensity = 0.7;
+  renderer.toneMappingExposure = 0.9;
+  hemi.intensity = on ? 0.35 : 1.4;
+  headlight.intensity = on ? 0.6 : 1.6;
+  keyLight.visible = ground.visible = on;
+  for (const m of lookMaterials.values()) m.envMapIntensity = on ? 0.8 : 0.6;
+  for (const m of bodyMaterials()) m.needsUpdate = true;
+  for (const b of bodies) b.edges.visible = !bodiesHidden && !on;
+  if (grid) grid.visible = !on;
+  $("#realBtn").setAttribute("aria-pressed", String(on));
+  needsRender = true;
+}
 
 // ---------- model ----------
 let state: ModelState | null = null; // latest from the server
@@ -137,7 +190,9 @@ function setModel(meshes: Body[], next: CadDoc) {
   bodies = meshes;
   doc = next;
   for (const b of bodies) {
-    b.mesh.visible = b.edges.visible = !bodiesHidden;
+    b.mesh.visible = !bodiesHidden;
+    b.edges.visible = !bodiesHidden && !realistic;
+    b.mesh.castShadow = b.mesh.receiveShadow = true; // only drawn while realistic
     scene.add(b.mesh, b.edges);
   }
   hoverKey = null;
@@ -563,7 +618,9 @@ function sizeGrid() {
   grid = new THREE.GridHelper(span, span / 10, p.grid2, p.grid1); // 10 mm cells
   grid.rotation.x = Math.PI / 2; // into XY
   grid.position.set(Math.round(box.getCenter(new THREE.Vector3()).x / 10) * 10, Math.round(box.getCenter(new THREE.Vector3()).y / 10) * 10, box.min.z - 0.01);
+  grid.visible = !realistic;
   scene.add(grid);
+  placeKeyLight(box);
 }
 
 // ---------- kernel worker ----------
@@ -939,6 +996,7 @@ function setTheme(t: Theme) {
   paintAll();
   dimLayer.setColor(pal().dim);
   section.setColors(pal().body, pal().edge);
+  (ground.material as THREE.ShadowMaterial).opacity = t === "dark" ? 0.45 : 0.18;
   emit("theme");
 }
 let xray = false;
@@ -1394,6 +1452,7 @@ $("#viewSheet").addEventListener("click", (e) => {
 });
 $("#fitBtn").addEventListener("click", () => (fitSelectionOrAll(), closeViewMenu()));
 $("#xrayBtn").addEventListener("click", () => setXray(!xray));
+$("#realBtn").addEventListener("click", () => setRealistic(!realistic));
 $("#sectionBtn").addEventListener("click", () => setSection(!section.on));
 $("#sectionBar").addEventListener("click", (e) => {
   const t = e.target as Element;
@@ -1453,6 +1512,7 @@ addEventListener("keydown", (e) => {
   else if (!e.shiftKey && VIEWS[e.key]) setView(e.key);
   else if (e.code === "KeyF") fitSelectionOrAll();
   else if (e.code === "KeyX") setXray(!xray);
+  else if (e.code === "KeyR" && !e.shiftKey) setRealistic(!realistic);
   else if (e.code === "KeyS" && e.shiftKey) section.on ? flipSection() : setSection(true);
   else if (e.code === "KeyS") setSection(!section.on);
   else if (e.code === "KeyP") setOrtho(!orthoOn), toast(orthoOn ? "Orthographic" : "Perspective", 700);
@@ -1676,7 +1736,10 @@ const host: ViewerHost = {
   },
   setBodiesHidden(on) {
     bodiesHidden = on;
-    for (const b of bodies) b.mesh.visible = b.edges.visible = !on;
+    for (const b of bodies) {
+      b.mesh.visible = !on;
+      b.edges.visible = !on && !realistic;
+    }
     if (on) setHover(null), (tip.hidden = true);
     needsRender = true;
   },
@@ -1715,6 +1778,7 @@ const host: ViewerHost = {
 // ---------- start ----------
 document.documentElement.dataset.theme = theme;
 setTreeOpen(phone.matches ? false : prefs.get("tree", true));
+setRealistic(prefs.get("realistic", false));
 renderTree();
 renderSelBar();
 sizeGrid();

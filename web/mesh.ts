@@ -2,6 +2,7 @@
 import * as THREE from "three";
 import { toCreasedNormals } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { acceleratedRaycast, computeBoundsTree, disposeBoundsTree } from "three-mesh-bvh";
+import type { Look } from "../src/appearance.ts";
 import type { BodyMesh } from "../src/geometry.ts";
 
 THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
@@ -16,6 +17,8 @@ export interface Body {
   refs: string[];
   range: { start: number; count: number }[]; // per ref: vertex range in the sorted, non-indexed buffer
   color: THREE.BufferAttribute;
+  looks: (Look | null)[]; // per ref; null is the viewer's default look
+  groupLooks: (Look | null)[]; // per geometry group (materialIndex)
   source: BodyMesh; // the welded kernel mesh, for exports that want shared vertices
 }
 
@@ -23,17 +26,32 @@ const CREASE = THREE.MathUtils.degToRad(30); // normals: smooth across shallower
 const FEATURE_EDGE = Math.cos(THREE.MathUtils.degToRad(20)); // lines: sharper than this, or where refs meet
 
 /**
- * Sorts triangles by ref so every ref is one contiguous vertex range (a highlight is one
- * range write), de-indexes, makes creased normals, feature lines and a BVH for picking.
+ * Sorts triangles by look, then ref, so every ref is one contiguous vertex range (a highlight is one
+ * range write) and every look one geometry group; de-indexes, makes creased normals, feature lines
+ * and a BVH for picking. `material` is one for everything or one per look.
  */
-export function toBody(m: BodyMesh, material: THREE.Material, edgeMaterial: THREE.LineBasicMaterial): Body {
+export function toBody(
+  m: BodyMesh, material: THREE.Material | ((look: Look | null) => THREE.Material), edgeMaterial: THREE.LineBasicMaterial,
+  lookOf: (ref: string) => Look | null = () => null,
+): Body {
   const tris = m.indices.length / 3;
   const counts = new Uint32Array(m.refs.length);
   for (let t = 0; t < tris; t++) counts[m.triRef[t]]++;
-  const range: Body["range"] = [];
+  const looks = m.refs.map(lookOf);
+  const groupLooks: (Look | null)[] = [];
+  const groupOf = looks.map((l) => {
+    const i = groupLooks.findIndex((g) => g?.key === l?.key);
+    return i >= 0 ? i : groupLooks.push(l) - 1;
+  });
+  const order = m.refs.map((_, r) => r).sort((a, b) => groupOf[a] - groupOf[b] || a - b);
+  const range: Body["range"] = new Array(m.refs.length);
+  const groups: { start: number; count: number }[] = groupLooks.map(() => ({ start: 0, count: 0 }));
   let acc = 0;
-  for (let r = 0; r < m.refs.length; r++) {
-    range.push({ start: acc * 3, count: counts[r] * 3 });
+  for (const r of order) {
+    const g = groups[groupOf[r]];
+    if (g.count === 0) g.start = acc * 3;
+    g.count += counts[r] * 3;
+    range[r] = { start: acc * 3, count: counts[r] * 3 };
     acc += counts[r];
   }
   const cursor = range.map((r) => r.start / 3);
@@ -58,10 +76,12 @@ export function toBody(m: BodyMesh, material: THREE.Material, edgeMaterial: THRE
   geo.setAttribute("color", color);
   geo.computeBoundingBox();
   geo.computeBoundingSphere();
+  groups.forEach((g, i) => geo.addGroup(g.start, g.count, i)); // before the BVH: it builds one root per group
   geo.computeBoundsTree();
-  const mesh = new THREE.Mesh(geo, material);
+  const mats = typeof material === "function" ? groupLooks.map(material) : groupLooks.map(() => material);
+  const mesh = new THREE.Mesh(geo, mats);
   const edges = new THREE.LineSegments(featureEdges(m), edgeMaterial);
-  return { id: m.bodyId, mesh, edges, triRef, refs: m.refs, range, color, source: m };
+  return { id: m.bodyId, mesh, edges, triRef, refs: m.refs, range, color, looks, groupLooks, source: m };
 }
 
 /** Lines where faces fold by more than 20°, or where two refs meet (even flush). Manifold meshes are welded, so each edge has exactly two triangles. */

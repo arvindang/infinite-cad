@@ -345,6 +345,20 @@ const staleRefs = gm.notes.stale_refs ?? [];
 ok(staleRefs.some((r) => r.ref === "base.top" && r.now === "plate.top") && staleRefs.some((r) => r.ref === "lid-knob" && r.removed_in > 0), "and the refs in them that were renamed or removed");
 ok((await call("write_notes", { link, markdown: n2.body, base_version: 2 })).notes_version === 2, "writing identical notes is a no-op");
 
+// 13b. appearance
+const look = (await call("get_model", { link })).tree.parts[0];
+const lookFeature = look.features[1].id;
+const ap = await call("edit_features", { link, ops: [
+  { op: "update", id: look.id, set: { appearance: "anodized-aluminum" } },
+  { op: "update", id: lookFeature, set: { appearance: { preset: "brass", roughness: 0.2 } } },
+], summary: "Materials" });
+ok([look.id, lookFeature].every((x) => ap.saved.changed.includes(x)), "edit_features sets a part's and a feature's appearance");
+const apTree = (await call("get_model", { link })).tree.parts[0];
+ok(apTree.appearance === "anodized-aluminum" && apTree.features[1].appearance.preset === "brass", "appearances read back");
+const badLook = await call("edit_features", { link, ops: [{ op: "update", id: lookFeature, set: { appearance: { preset: "unobtanium", color: "red" } } }] }, true);
+ok(badLook.includes('unknown appearance preset "unobtanium"') && badLook.includes("stainless-steel") && badLook.includes("#rrggbb"), "a bad appearance is rejected with the presets listed");
+ok((await call("edit_features", { link, ops: [{ op: "update", id: look.id, set: { features: [] } }] }, true)).includes("only change name and appearance"), "a part update can't touch its features");
+
 // 14. trash
 ok((await rest(`/api/models/${id}`, "DELETE")).ok && (await rest(`/api/models/${id}`)).status === 410, "a deleted model reads as gone (410)");
 const deleted = await call("get_model", { link }, true);

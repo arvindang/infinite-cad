@@ -2,6 +2,7 @@
 // (one planar face per triangle); the exact one comes from OpenCascade in web/step-worker.ts.
 import * as THREE from "three";
 import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
+import type { Look } from "../src/appearance.ts";
 import type { Body } from "./mesh";
 
 export interface ExportFormat {
@@ -13,9 +14,9 @@ export interface ExportFormat {
 
 export const FORMATS: ExportFormat[] = [
   { id: "stl", label: "STL", ext: "stl", note: "3D printing · mm" },
-  { id: "3mf", label: "3MF", ext: "3mf", note: "Slicers · parts and mm kept" },
+  { id: "3mf", label: "3MF", ext: "3mf", note: "Slicers · parts, colors and mm kept" },
   { id: "step", label: "STEP", ext: "step", note: "CAD import · exact solids, mm" },
-  { id: "glb", label: "GLB", ext: "glb", note: "Web, AR, Blender · metres, Y up" },
+  { id: "glb", label: "GLB", ext: "glb", note: "Web, AR, Blender · materials, metres, Y up" },
   { id: "obj", label: "OBJ", ext: "obj", note: "Mesh tools · mm" },
   { id: "dxf", label: "DXF", ext: "dxf", note: "Laser, waterjet, router · flat face outline, mm" },
 ];
@@ -70,18 +71,36 @@ function toObj(bodies: Body[], name: string): Blob {
   return new Blob([out.join("\n") + "\n"], { type: "model/obj" });
 }
 
-/** 3MF: one object per part, millimetres. A stored (uncompressed) zip. */
+/** 3MF: one object per part, millimetres, and base materials when the model has appearances. A stored (uncompressed) zip. */
 function to3mf(bodies: Body[]): Blob {
   const objects: string[] = [];
   const items: string[] = [];
-  bodies.forEach(({ id, source: m }, k) => {
+  // one <base> per look; the default look only if some faces have none
+  const colored = bodies.some((b) => b.looks.some(Boolean));
+  const mats: (Look | null)[] = [];
+  const matIndex = (l: Look | null) => {
+    const i = mats.findIndex((x) => x?.key === l?.key);
+    return i >= 0 ? i : mats.push(l) - 1;
+  };
+  const pid = bodies.length + 1;
+  bodies.forEach(({ id, source: m, looks }, k) => {
     const p = m.positions, ix = m.triVerts;
     const verts: string[] = [], tris: string[] = [];
     for (let i = 0; i < p.length; i += 3) verts.push(`<vertex x="${num(p[i])}" y="${num(p[i + 1])}" z="${num(p[i + 2])}"/>`);
-    for (let t = 0; t < ix.length; t += 3) tris.push(`<triangle v1="${ix[t]}" v2="${ix[t + 1]}" v3="${ix[t + 2]}"/>`);
-    objects.push(`<object id="${k + 1}" name="${xml(id)}" type="model"><mesh><vertices>${verts.join("")}</vertices><triangles>${tris.join("")}</triangles></mesh></object>`);
+    const refMat = colored ? looks.map(matIndex) : [];
+    const first = refMat[m.triRef[0]] ?? 0;
+    for (let t = 0; t < ix.length; t += 3) {
+      const mi = colored ? refMat[m.triRef[t / 3]] : first;
+      tris.push(`<triangle v1="${ix[t]}" v2="${ix[t + 1]}" v3="${ix[t + 2]}"${mi !== first ? ` pid="${pid}" p1="${mi}"` : ""}/>`);
+    }
+    const prop = colored ? ` pid="${pid}" pindex="${first}"` : "";
+    objects.push(`<object id="${k + 1}" name="${xml(id)}" type="model"${prop}><mesh><vertices>${verts.join("")}</vertices><triangles>${tris.join("")}</triangles></mesh></object>`);
     items.push(`<item objectid="${k + 1}"/>`);
   });
+  if (colored) {
+    const base = mats.map((l) => `<base name="${xml(l?.name ?? "default")}" displaycolor="${(l?.color ?? DEFAULT_COLOR).toUpperCase()}FF"/>`);
+    objects.unshift(`<basematerials id="${pid}">${base.join("")}</basematerials>`);
+  }
   const model = `<?xml version="1.0" encoding="UTF-8"?>
 <model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
 <metadata name="Application">Infinite CAD</metadata>
@@ -101,15 +120,31 @@ async function toGlb(bodies: Body[], name: string): Promise<Blob> {
   root.name = name;
   root.rotation.x = -Math.PI / 2; // Z up -> Y up
   root.scale.setScalar(0.001); // mm -> m
-  const material = new THREE.MeshStandardMaterial({ color: 0xc4c7cc, roughness: 0.85, metalness: 0 });
-  material.name = "part";
+  const materials = new Map<string, THREE.MeshStandardMaterial>();
+  const materialOf = (l: Look | null) => {
+    const key = l?.key ?? "";
+    let m = materials.get(key);
+    if (!m) {
+      m = new THREE.MeshStandardMaterial(l
+        ? { color: new THREE.Color(l.color), roughness: l.roughness, metalness: l.metalness }
+        : { color: DEFAULT_COLOR, roughness: 0.85, metalness: 0 });
+      const name = l?.name ?? "part";
+      m.name = [...materials.values()].some((x) => x.name === name) ? `${name}-${materials.size + 1}` : name;
+      materials.set(key, m);
+    }
+    return m;
+  };
   const geos: THREE.BufferGeometry[] = [];
   for (const b of bodies) {
+    const src = b.mesh.geometry;
+    // the BVH reordered the index within each group; keep it so groups still select their triangles
     const g = new THREE.BufferGeometry();
-    g.setAttribute("position", b.mesh.geometry.attributes.position);
-    g.setAttribute("normal", b.mesh.geometry.attributes.normal);
+    g.setAttribute("position", src.attributes.position);
+    g.setAttribute("normal", src.attributes.normal);
+    if (src.index) g.setIndex(src.index);
+    for (const gr of src.groups) g.addGroup(gr.start, gr.count, gr.materialIndex);
     geos.push(g);
-    const mesh = new THREE.Mesh(g, material);
+    const mesh = new THREE.Mesh(g, b.groupLooks.map(materialOf));
     mesh.name = b.id;
     root.add(mesh);
   }
@@ -118,7 +153,7 @@ async function toGlb(bodies: Body[], name: string): Promise<Blob> {
     return new Blob([glb], { type: "model/gltf-binary" });
   } finally {
     for (const g of geos) g.dispose();
-    material.dispose();
+    for (const m of materials.values()) m.dispose();
   }
 }
 
@@ -189,6 +224,7 @@ function toStep(bodies: Body[], name: string): Blob {
 }
 
 // ---------- helpers ----------
+const DEFAULT_COLOR = "#c4c7cc";
 const num = (x: number) => String(Math.abs(x) < 1e-9 ? 0 : +x.toPrecision(9));
 /** A STEP REAL: always has a decimal point in the mantissa. */
 function real(x: number): string {

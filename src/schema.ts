@@ -1,6 +1,8 @@
 // Infinite CAD feature tree: types, ref parsing, roles and validation.
 // Environment-neutral: no DOM, no node APIs, no WASM.
 
+import { type Appearance, PRESETS, validateAppearance } from "./appearance.ts";
+
 export type Vec2 = [number, number];
 export type Vec3 = [number, number, number];
 export type Op = "union" | "subtract" | "intersect";
@@ -13,6 +15,8 @@ export interface CadDoc {
 export interface Part {
   id: string;
   name?: string;
+  /** Default look for the part's faces. */
+  appearance?: Appearance;
   features: Feature[];
 }
 
@@ -31,6 +35,8 @@ interface FeatureBase {
   /** Degrees, applied X then Y then Z. */
   rotation?: Vec3;
   pattern?: Pattern;
+  /** Look of the faces this feature makes (cuts included); overrides the part's. */
+  appearance?: Appearance;
   note?: string;
 }
 
@@ -74,7 +80,8 @@ Types and face roles:
 Placement: +Z up, mm. A primitive's origin is the center of its bottom face (sphere: center); center:true centers it on Z. position:[x,y,z], rotation:[x,y,z] degrees.
 "at":"<feature>.<role>" puts position/rotation/pattern in that flat face's frame: origin at the face center, +Z out of the solid (into the void for a cut), X along the target feature's X for top/bottom. Only earlier features in the same part.
 pattern (one of): {linear:{count, step:[x,y,z]}}, {grid:{count:[nx,ny], step:[dx,dy]}}, {circular:{count, angle?, center?:[x,y]}}. Instance n (from 1) is <id>:<n>.
-Refs: part | feature | feature.role | feature:n.role, e.g. base.top, mount-holes:2.wall.`;
+Refs: part | feature | feature.role | feature:n.role, e.g. base.top, mount-holes:2.wall.
+appearance? (part or feature; a feature's wins on its faces, cuts too): ${Object.keys(PRESETS).join("|")} or {preset?, color?:"#rrggbb", metalness?, roughness?: 0-1}. Looks only.`;
 }
 
 // ---------- refs ----------
@@ -230,6 +237,7 @@ export function validate(doc: CadDoc): Issue[] {
   doc.parts.forEach((part, pi) => {
     const pp = `parts[${pi}]`;
     claim(part?.id, `${pp}.id`);
+    if (part?.appearance != null) validateAppearance(part.appearance, `${pp}.appearance`, `part "${part.id}"`, add);
     if (!Array.isArray(part?.features) || part.features.length === 0) {
       add(`${pp}.features`, "bad_param", `part "${part?.id}" needs at least one feature`);
       return;
@@ -310,6 +318,7 @@ export function validate(doc: CadDoc): Issue[] {
       }
       if (f.position != null && !isVec(f.position, 3)) add(`${fp}.position`, "bad_param", `${label}: position must be [x, y, z]`);
       if (f.rotation != null && !isVec(f.rotation, 3)) add(`${fp}.rotation`, "bad_param", `${label}: rotation must be [x, y, z] degrees`);
+      if (f.appearance != null) validateAppearance(f.appearance, `${fp}.appearance`, label, add);
       if (f.op != null && !["union", "subtract", "intersect"].includes(f.op)) add(`${fp}.op`, "bad_op", `${label}: op must be union, subtract or intersect`);
       if (i === 0 && f.op && f.op !== "union") add(`${fp}.op`, "bad_op", `${label}: the first feature of part "${part.id}" starts the body; it can't ${f.op}`);
       if (i === 0 && f.type === "hole") add(`${fp}.type`, "bad_op", `${label}: a part can't start with a hole`);

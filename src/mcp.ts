@@ -599,7 +599,7 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
   const Op = z.discriminatedUnion("op", [
     z.object({
       op: z.literal("update"),
-      id: z.string().describe("Feature to change"),
+      id: z.string().describe("Feature to change, or a part (name and appearance only)"),
       set: z.record(z.string(), z.unknown()).describe("Fields to change, as a JSON merge patch (null deletes a field). Can't change id or type"),
     }),
     z.object({ op: z.literal("replace"), id: z.string(), feature: FeatureIn.describe("The whole new feature; its id must equal id (use to change type)") }),

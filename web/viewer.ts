@@ -2,6 +2,7 @@
 // and copies links (…/m/<id>?v=<n>#base.top,mount-holes:2) to paste back to the agent.
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { type Body, disposeBody, toBody } from "./mesh";
 import { type ExportFormat, FORMATS, exportBodies } from "./export";
 import { type Dim, DimLayer, type Unit, UNITS, boxDims, faceDims, formatLength, pitchCircle } from "./measure";
@@ -9,6 +10,7 @@ import { Section } from "./section";
 import type { BuildReply, BuildRequest } from "./kernel-worker";
 import type { StepReply, StepRequest } from "./step-worker";
 import { parseRef, type CadDoc, type Ref, type Vec3 } from "../src/schema.ts";
+import { type Look, looksByFeature } from "../src/appearance.ts";
 import type { CameraPose, ModelState, ServerMessage, VersionDiff, VersionInfo, VersionPage, VersionTree } from "../src/collab.ts";
 import { $, MOD, copy, escapeHtml, prefs, rememberModel, toast, viewerId, wireCopyButtons } from "./shared";
 import type { Hit, HostEvent, SelAction, Split, Tool, ViewerHost } from "./host";
@@ -89,7 +91,29 @@ const material = new THREE.MeshStandardMaterial({
   polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1, // lines sit on top
 });
 const edgeMaterial = new THREE.LineBasicMaterial({ transparent: true, opacity: 0.55 });
-const section = new Section(scene, [material, edgeMaterial]);
+const clipped: THREE.Material[] = [material, edgeMaterial];
+const section = new Section(scene, clipped);
+// Parts with an appearance get a material per metalness/roughness (color stays in the vertex
+// colors, so highlights work the same) and a studio environment to reflect: metal needs one.
+let studioEnv: THREE.Texture | null = null;
+const lookMaterials = new Map<string, THREE.MeshStandardMaterial>();
+function materialFor(look: Look | null): THREE.Material {
+  if (!look) return material;
+  const key = `${look.metalness}/${look.roughness}`;
+  let m = lookMaterials.get(key);
+  if (!m) {
+    studioEnv ??= new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+    m = material.clone();
+    m.metalness = look.metalness;
+    m.roughness = look.roughness;
+    m.envMap = studioEnv;
+    m.envMapIntensity = 0.6;
+    lookMaterials.set(key, m);
+    clipped.push(m);
+  }
+  return m;
+}
+const bodyMaterials = () => [material, ...lookMaterials.values()];
 section.setColors(pal().body, pal().edge);
 let grid: THREE.GridHelper | null = null;
 
@@ -183,7 +207,8 @@ const flashC = new THREE.Color();
 function paintRef(b: Body, r: number) {
   const ref = b.refs[r];
   const p = pal();
-  tmp.setHex(p.body);
+  const look = b.looks[r];
+  tmp.setHex(look ? parseInt(look.color.slice(1), 16) : p.body);
   accentC.setHex(p.accent);
   const sel = selectedRefs.has(ref), hov = hoverRefs.has(ref);
   if (sel) tmp.lerp(accentC, hov ? 0.9 : 0.75);
@@ -587,7 +612,9 @@ function built(r: BuildReply, job: NonNullable<typeof building>) {
   errors = r.errors;
   const before = shownVersion;
   shownVersion = job.version;
-  setModel(r.bodies.map((m) => toBody(m, material, edgeMaterial)), job.tree);
+  const looks = looksByFeature(job.tree);
+  const lookOf = (ref: string) => looks.get(parseRef(ref)?.id ?? "") ?? null;
+  setModel(r.bodies.map((m) => toBody(m, materialFor, edgeMaterial, lookOf)), job.tree);
   renderTree();
   const first = firstBuild && bodies.length > 0;
   if (!first) {
@@ -917,10 +944,12 @@ function setTheme(t: Theme) {
 let xray = false;
 function setXray(on: boolean) {
   xray = on;
-  material.transparent = on;
-  material.opacity = on ? 0.35 : 1;
-  material.depthWrite = !on;
-  material.needsUpdate = true;
+  for (const m of bodyMaterials()) {
+    m.transparent = on;
+    m.opacity = on ? 0.35 : 1;
+    m.depthWrite = !on;
+    m.needsUpdate = true;
+  }
   $("#xrayBtn").setAttribute("aria-pressed", String(on));
   needsRender = true;
 }

@@ -9,7 +9,7 @@ import { type CadDoc, type Feature, type Issue, type Part, ID_RE, instanceCount,
 const KEY_ORDER = [
   "units", "parts", "id", "name", "type", "op", "at", "position", "rotation",
   "size", "diameter", "diameterTop", "height", "depth", "points", "arcs", "edges", "angle", "center",
-  "pattern", "linear", "grid", "circular", "count", "step", "note", "features",
+  "pattern", "linear", "grid", "circular", "count", "step", "appearance", "preset", "color", "metalness", "roughness", "note", "features",
 ];
 const rank = (k: string) => { const i = KEY_ORDER.indexOf(k); return i < 0 ? KEY_ORDER.length : i; };
 
@@ -67,7 +67,7 @@ export function diff(prev: CadDoc, next: CadDoc): TreeDiff {
   const key = (d: CadDoc) => {
     const m = new Map<string, string>();
     for (const p of d.parts ?? []) {
-      m.set(p.id, canonical({ part: true, name: p.name }));
+      m.set(p.id, canonical({ part: true, name: p.name, appearance: p.appearance }));
       for (const f of p.features ?? []) m.set(f.id, canonical({ part: p.id, f }));
     }
     return m;
@@ -241,9 +241,17 @@ export function applyOps(doc: CadDoc, ops: EditOp[]): ApplyResult {
   ops.forEach((op, i) => {
     switch (op?.op) {
       case "update": {
-        const loc = findFeature(next, op.id);
-        if (!loc) return fail(i, `no feature "${op.id}"${hint(op.id)}`);
         if (!op.set || typeof op.set !== "object" || Array.isArray(op.set)) return fail(i, "set must be an object of fields to change");
+        const pi = next.parts.findIndex((p) => p.id === op.id);
+        if (pi >= 0) {
+          const bad = Object.keys(op.set).filter((k) => k !== "name" && k !== "appearance");
+          if (bad.length) return fail(i, `on a part, set can only change name and appearance (not ${bad.join(", ")}); edit its features by their ids`);
+          next.parts[pi] = mergePatch(next.parts[pi], op.set) as Part;
+          touched.set(op.id, i);
+          return;
+        }
+        const loc = findFeature(next, op.id);
+        if (!loc) return fail(i, `no feature or part "${op.id}"${hint(op.id)}`);
         if ("id" in op.set || "type" in op.set) return fail(i, `set can't change id or type; use rename for the id, replace for the type`);
         loc.part.features[loc.index] = mergePatch(loc.feature, op.set) as Feature;
         touched.set(op.id, i);

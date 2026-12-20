@@ -4,6 +4,7 @@ import type * as THREE from "three";
 import type { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import type { CadDoc } from "../src/schema.ts";
 import type { BuildResult } from "../src/geometry.ts";
+import type { JointMotion } from "../src/joints.ts";
 import type { CameraPose, ServerMessage } from "../src/collab.ts";
 
 /**
@@ -46,8 +47,8 @@ export interface Split {
 
 export type HostEvent = "selection" | "build" | "tree" | "theme" | "load" | "render" | "claim" | "resize" | "bodies";
 
-/** Params syncUrl keeps in the address bar. arr, ex and iso are view state that copied links keep too. */
-export type UrlParam = "c" | "pin" | "cmp" | "arr" | "ex" | "iso";
+/** Params syncUrl keeps in the address bar. arr, ex, iso and pose are view state that copied links keep too. */
+export type UrlParam = "c" | "pin" | "cmp" | "arr" | "ex" | "iso" | "pose";
 
 export interface ViewerHost {
   modelId: string;
@@ -107,6 +108,8 @@ export interface ViewerHost {
   bodies(): { id: string; mesh: THREE.Mesh; edges: THREE.LineSegments }[];
   /** The last build on screen (bodies, part stats, features), or null before the first. */
   buildResult(): BuildResult | null;
+  /** The last build's joint sweeps (where each driving joint first collides), empty without joints. */
+  motion(): JointMotion[];
   /**
    * Model → world matrix per part (missing = identity), kept across builds until replaced; null = all at identity.
    * Picking, fitting, measuring and pins follow. `why` is what a refused Section says while parts are moved.
@@ -136,7 +139,7 @@ export interface ViewerHost {
   /** Unmodified keydowns (Shift allowed, not Escape), outside inputs, before the viewer's own keys. Return true = handled. */
   onKey(fn: (e: KeyboardEvent) => boolean): void;
   /** Esc after menus and popovers close, before the viewer clears the selection. Lower priority runs first; true = handled.
-   *  Order: 10 comment popover, 20 compare, 30 comment mode, 40 notes/history panel, 50 pinned version, 60 isolate. */
+   *  Order: 10 comment popover, 20 compare, 30 comment mode, 40 notes/history panel, 50 pinned version, 60 isolate, 65 joints bar. */
   onEscape(priority: number, fn: () => boolean): void;
   addSelAction(a: SelAction): void;
   /** The selection bar's hint while nothing is selected (inner html of .hint); return null for the viewer's own. */

@@ -170,9 +170,20 @@
   <kbd>V</kbd>
   <input type="range" id="explodeAmt" min="0" max="100" step="1" aria-label="How far apart the parts are" title="How far apart the parts are" hidden>
   <span class="note" id="plateNote" hidden></span>
+  <button class="btn joints-btn" id="motionBtn" aria-pressed="false" title="Joints: move the mechanism through its range (J)" hidden>Joints <kbd>J</kbd></button>
   <span class="iso" id="isoChip" hidden><span class="label">Isolated:</span> <span class="parts"></span><button class="btn" data-act="show-all" title="Show every part (I or Esc)">Show all <kbd>I</kbd></button></span>
 </div>
 <!-- /arrange:bar -->
+<!-- motion:bar -->
+<div class="motion-bar" id="motionBar" role="group" aria-label="Joints" hidden>
+  <div class="rows" id="motionRows"></div>
+  <div class="foot">
+    <button class="btn" id="motionPlay" aria-pressed="false" title="Sweep every joint back and forth through its range"><span class="label">Play</span></button>
+    <span class="hint">Double-click a name for its rest pose</span>
+    <button class="btn" id="motionClose" title="Back to rest (J or Esc)" aria-label="Close joints">✕ <kbd>J</kbd></button>
+  </div>
+</div>
+<!-- /motion:bar -->
 <div class="section-bar" id="sectionBar" role="group" aria-label="Section" hidden>
   <span class="label">Section</span>
   <div class="seg">

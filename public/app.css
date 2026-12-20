@@ -221,6 +221,28 @@ body.comparing .arrange-bar { display: none; }
 .arrange-bar .iso .parts { font: 12px var(--mono); color: var(--accent); overflow: hidden; text-overflow: ellipsis; max-width: 24ch; }
 body.arrange-on .section-bar { top: 104px; }
 
+/* ---------- joints bar (web/motion.ts) ---------- */
+.motion-bar {
+  position: fixed; left: 12px; right: 12px; margin-inline: auto; width: min(460px, calc(100vw - 24px)); bottom: calc(var(--dock) + 64px); z-index: 8;
+  display: flex; flex-direction: column; gap: 6px; padding: 8px 8px 6px 12px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow);
+}
+.motion-bar[hidden] { display: none; }
+body.comparing .motion-bar { display: none; }
+.motion-bar .rows { display: flex; flex-direction: column; gap: 4px; max-height: 40vh; overflow-y: auto; }
+.motion-bar .joint { display: grid; grid-template-columns: minmax(8ch, 14ch) 1fr 8ch; align-items: center; gap: 10px; }
+.motion-bar .name { font: 12px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: default; user-select: none; }
+.motion-bar .name .fol { color: var(--muted); }
+.motion-bar .track { position: relative; display: flex; align-items: center; }
+.motion-bar .track input { width: 100%; margin: 0; accent-color: var(--accent); }
+.motion-bar .track .hit { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; background: var(--danger); border-radius: 1px; pointer-events: auto; }
+.motion-bar .val { font: 12px var(--mono); color: var(--muted); text-align: right; white-space: nowrap; }
+.motion-bar .val.warn { color: var(--danger); font-weight: 600; }
+.motion-bar .foot { display: flex; align-items: center; gap: 8px; }
+.motion-bar .foot .hint { flex: 1; font-size: 12px; color: var(--muted); }
+.motion-bar .btn[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
+@media (pointer: coarse) { .motion-bar kbd, .motion-bar .foot .hint { display: none; } }
+
 /* ---------- axis triad: which way X, Y, Z point; click an end to look along it ---------- */
 .triad { position: fixed; right: calc(var(--right-inset, 0px) + 12px); bottom: calc(var(--dock) + 12px); width: 112px; height: 112px; z-index: 7; overflow: visible; user-select: none; }
 .triad line { stroke-width: 2.5; stroke-linecap: round; }

@@ -19,18 +19,20 @@ import type { BuildResult } from "../src/geometry.ts";
 import { initComments } from "./comments";
 import { initHistory } from "./history";
 import { initArrange } from "./arrange";
+import { initMotion } from "./motion";
+import type { JointMotion } from "../src/joints.ts";
 
 const modelId = location.pathname.split("/")[2] ?? "";
 const phone = matchMedia("(max-width: 820px)");
 const coarse = matchMedia("(pointer: coarse)");
 const query = new URLSearchParams(location.search);
 const linkedVersion = Number(query.get("v")) || 0;
-/** Params the modules own; syncUrl keeps them. ?v=N&pin opens vN pinned. arr/ex/iso (web/arrange.ts) are view state copied links keep. */
-const URL_PARAMS: UrlParam[] = ["pin", "cmp", "c", "arr", "ex", "iso"];
-const VIEW_PARAMS: UrlParam[] = ["arr", "ex", "iso"];
-/** k=v pairs; commas stay readable (iso=lid,base). */
+/** Params the modules own; syncUrl keeps them. ?v=N&pin opens vN pinned. arr/ex/iso (web/arrange.ts) and pose (web/motion.ts) are view state copied links keep. */
+const URL_PARAMS: UrlParam[] = ["pin", "cmp", "c", "arr", "ex", "iso", "pose"];
+const VIEW_PARAMS: UrlParam[] = ["arr", "ex", "iso", "pose"];
+/** k=v pairs; commas and colons stay readable (iso=lid,base, pose=hinge:90). */
 const urlQuery = (keys: UrlParam[]) => keys.filter((k) => urlParams.has(k))
-  .map((k) => (k === "pin" ? k : `${k}=${encodeURIComponent(urlParams.get(k)!).replace(/%2C/gi, ",")}`));
+  .map((k) => (k === "pin" ? k : `${k}=${encodeURIComponent(urlParams.get(k)!).replace(/%2C/gi, ",").replace(/%3A/gi, ":")}`));
 const urlParams = new Map<UrlParam, string>();
 for (const k of URL_PARAMS) if (query.has(k)) urlParams.set(k, k === "pin" ? "1" : query.get(k)!);
 let pinned: number | null = urlParams.has("pin") && linkedVersion ? linkedVersion : null;
@@ -124,6 +126,7 @@ let partMatrixWhy = "";
 let partShownFn: ((part: string) => boolean) | null = null;
 let sceneBoxFn: (() => THREE.Box3 | null) | null = null;
 let lastBuild: BuildResult | null = null;
+let lastMotion: JointMotion[] = [];
 const bodyShown = (b: Body) => !bodiesHidden && (partShownFn?.(b.id) ?? true);
 function placeBody(b: Body) {
   const m = partMatrices.get(b.id);
@@ -640,6 +643,7 @@ function built(r: BuildReply, job: NonNullable<typeof building>) {
   const before = shownVersion;
   shownVersion = job.version;
   lastBuild = { ok: r.ok, issues: r.issues, errors: r.errors, bodies: r.bodies, parts: r.parts ?? {}, features: r.features ?? {}, designedRefs: [], ms: r.ms, ...(({ doc, values, uses, drivenBy }) => ({ doc, params: { values, uses, drivenBy } }))(paramsOf(job.tree)) };
+  lastMotion = r.motion ?? [];
   partStats = r.parts;
   const reference = new Set(job.tree.parts.filter((p) => p.reference).map((p) => p.id));
   setModel(r.bodies.map((m) => (reference.has(m.bodyId) ? toBody(m, ghostMaterial, ghostEdgeMaterial) : toBody(m, material, edgeMaterial))), job.tree);
@@ -1762,6 +1766,7 @@ const host: ViewerHost = {
   bodiesHidden: () => bodiesHidden,
   bodies: () => bodies.map(({ id, mesh, edges }) => ({ id, mesh, edges })),
   buildResult: () => lastBuild,
+  motion: () => lastMotion,
   setPartMatrices(m, why) {
     const was = partMatrices.size > 0;
     partMatrices = m ?? new Map();
@@ -1835,6 +1840,7 @@ sizeGrid();
 paintAll();
 initComments(host);
 initHistory(host);
-initArrange(host);
+const arrange = initArrange(host);
+initMotion(host, arrange);
 requestAnimationFrame(loop);
 load().then(connect);

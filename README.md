@@ -57,6 +57,7 @@ Viewer (web/) ──► /api/models/:id/...  ──►  CadModel Durable Object 
 - **Scoped edits.** `edit_features` takes ops (`update` as a JSON merge patch, `replace`, `add`, `add_part`, `remove`, `rename`), applies them to the current tree, validates the result once, and saves all or nothing. Everything not named stays byte-identical.
 - **Ids are addresses.** Renames record an alias, so old links resolve as `renamed` with the new ref; removed ids resolve as `removed` with what they were. Reusing a removed id warns.
 - **Facts.** The Worker builds each version once (LRU per isolate) and `resolve` reads area, centroid, normal, plane offset, bbox, adjacency and patches from the mesh, plus the exact designed frame from the parameters. Part stats: volume, size, through-hole count, components.
+- **Interference and clearance.** Every save and `get_model` intersect each pair of parts whose boxes overlap (manifold booleans on the built meshes, once per version) and report `interference`: the two parts, the overlap volume (over 0.01 mm³), the faces that bound it and its box, plus one warning per clash. `resolve` with refs in two or more parts adds `gap_mm`, the exact min distance between each pair. Parts marked `reference: true` (a mating board, a fixture) are checked like any other, drawn ghosted in the viewer and left out of every export. src/interference.ts takes optional per-part matrices, so posed assemblies reuse it.
 - **Validation is structural.** A write is rejected on schema problems (bad ids, refs to later features, unknown roles, …) with every problem listed. Build problems (a cut that empties a part) come back as warnings.
 - **History.** Every version is kept with what it added, changed, removed and renamed. The API pages through them, diffs any two per property (following renames), and restores an old version as a new one, undoing renames made since so links keep working.
 - **Comments.** People pin threads to a part, feature or face (or the whole model) at the version they're looking at, with the camera they used and the ref's measured facts. A thread follows renames and detaches when its ref is removed; the agent sees open threads in `get_model`, gets the thread plus facts then vs now from `resolve` on a `?c=<thread>` link, and replies or resolves with `comment`.
@@ -68,10 +69,10 @@ Viewer (web/) ──► /api/models/:id/...  ──►  CadModel Durable Object 
 | Tool | What |
 |---|---|
 | `create_model` | New model (optionally with its first tree); returns the link |
-| `get_model` | Tree, feature index (part, op, depends_on, dependents), part stats, warnings, history, open comments, notes; `version` reads an old tree (every version is kept) |
-| `resolve` | What a link's `#refs` mean now: status (ok / renamed / removed / unknown / unknown_role), facts, dependencies, `changed_since_seen`, `edit_scope`. A comment link (`?c=<thread>`) also returns the thread, what it's pinned to now, and facts then vs now |
+| `get_model` | Tree, feature index (part, op, depends_on, dependents), part stats, warnings, `interference` between parts, history, open comments, notes; `version` reads an old tree (every version is kept) |
+| `resolve` | What a link's `#refs` mean now: status (ok / renamed / removed / unknown / unknown_role), facts, dependencies, `changed_since_seen`, `edit_scope`, and `gap_mm` between refs in different parts. A comment link (`?c=<thread>`) also returns the thread, what it's pinned to now, and facts then vs now |
 | `start_edit` | Claim the model for 10 min with a task and the refs you'll touch |
-| `write_model` | Replace the whole tree (`renames` keeps links) |
+| `write_model` | Replace the whole tree (`renames` keeps links). Every write returns warnings, `interference` and part stats |
 | `edit_features` | The scoped edit |
 | `release_edit` | Give up a claim |
 | `comment` | Reply to, resolve or reopen a thread people started (`?c=<thread>` link) |
@@ -93,6 +94,7 @@ Viewer (web/) ──► /api/models/:id/...  ──►  CadModel Durable Object 
 | X | X-ray |
 | S / Shift+S | Section: cut the model open to see inside (along the axis you're looking down most, or the selected face: parallel to a flat face, through the axis of a hole) / flip to the other half. The bar picks X, Y, Z or Face and slides the cut, with its position in the current units |
 | M | Measure: every part's X/Y/Z, hole Ø and circular patterns' pitch circles; with a selection, only its dimensions (a selected circular pattern shows its pitch circle even outside Measure) |
+| K | Clashes: the overlap between parts, in red through the model (a toast lists them, or says nothing overlaps) |
 | U | Units for measurements: mm, inches, metres |
 | T | Light / dark |
 | E | Export menu, then 1–6: STL, 3MF, STEP (exact solids), GLB, OBJ, DXF (flat outline of the selected face or part, else every part) |

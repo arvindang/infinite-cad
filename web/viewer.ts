@@ -3,9 +3,10 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { type Body, disposeBody, toBody } from "./mesh";
-import { type ExportFormat, FORMATS, exportBodies } from "./export";
+import { type ExportFormat, FORMATS, exportBodies, printable } from "./export";
 import { type Dim, DimLayer, type Unit, UNITS, boxDims, faceDims, formatLength, pitchCircle } from "./measure";
 import { Section } from "./section";
+import { ClashLayer } from "./clash";
 import type { BuildReply, BuildRequest } from "./kernel-worker";
 import type { StepReply, StepRequest } from "./step-worker";
 import { parseRef, type CadDoc, type Ref, type Vec3 } from "../src/schema.ts";
@@ -89,7 +90,11 @@ const material = new THREE.MeshStandardMaterial({
   polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1, // lines sit on top
 });
 const edgeMaterial = new THREE.LineBasicMaterial({ transparent: true, opacity: 0.55 });
-const section = new Section(scene, [material, edgeMaterial]);
+// Reference parts (mating bodies, fixtures): ghosted, still pickable and linkable.
+const ghostMaterial = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85, metalness: 0, transparent: true, opacity: 0.28, depthWrite: false });
+const ghostEdgeMaterial = new THREE.LineBasicMaterial({ transparent: true, opacity: 0.2 });
+const section = new Section(scene, [material, edgeMaterial, ghostMaterial, ghostEdgeMaterial]);
+const clashLayer = new ClashLayer(scene);
 section.setColors(pal().body, pal().edge);
 let grid: THREE.GridHelper | null = null;
 
@@ -208,6 +213,7 @@ function paintAll() {
   const p = pal();
   scene.background = new THREE.Color(p.bg);
   edgeMaterial.color.setHex(p.edge);
+  ghostEdgeMaterial.color.setHex(p.edge);
   needsRender = true;
 }
 function repaint(refs: Iterable<string>) {
@@ -550,7 +556,7 @@ const buildWaiters = new Map<number, () => void>(); // seq -> resolve, for showV
 function requestBuild(version: number, tree: CadDoc, extra: { changed?: string[]; summary?: string } = {}) {
   building = { seq: ++seq, version, tree, ...extra };
   renderSelBar();
-  worker.postMessage({ seq, doc: tree } satisfies BuildRequest);
+  worker.postMessage({ seq, doc: tree, clashes: true } satisfies BuildRequest);
   return seq;
 }
 function settleBuilds(upTo = Infinity) {
@@ -587,7 +593,10 @@ function built(r: BuildReply, job: NonNullable<typeof building>) {
   errors = r.errors;
   const before = shownVersion;
   shownVersion = job.version;
-  setModel(r.bodies.map((m) => toBody(m, material, edgeMaterial)), job.tree);
+  const reference = new Set(job.tree.parts.filter((p) => p.reference).map((p) => p.id));
+  setModel(r.bodies.map((m) => (reference.has(m.bodyId) ? toBody(m, ghostMaterial, ghostEdgeMaterial) : toBody(m, material, edgeMaterial))), job.tree);
+  clashLayer.set(r.clashes);
+  if (clashLayer.on && !r.clashes.length) setClashes(false), toast("No parts overlap now", 1500);
   renderTree();
   const first = firstBuild && bodies.length > 0;
   if (!first) {
@@ -924,6 +933,17 @@ function setXray(on: boolean) {
   $("#xrayBtn").setAttribute("aria-pressed", String(on));
   needsRender = true;
 }
+// ---------- clashes ----------
+function setClashes(on: boolean) {
+  if (on && !clashLayer.count) return void toast("No parts overlap", 1500);
+  clashLayer.show(on);
+  $("#clashBtn").setAttribute("aria-pressed", String(on));
+  if (on) {
+    const lines = clashLayer.list.slice(0, 4).map((c) => `<code>${escapeHtml(c.parts[0])}</code> and <code>${escapeHtml(c.parts[1])}</code> overlap ${c.volume_mm3} mm³`);
+    toast(lines.join("<br>") + (clashLayer.count > 4 ? `<br>and ${clashLayer.count - 4} more` : ""), 3500);
+  }
+  needsRender = true;
+}
 // ---------- section ----------
 /** A face aim keeps its own normal and position along it, so flipping doesn't change what the readout means. */
 type SectionAim = { kind: "axis"; axis: 0 | 1 | 2 } | { kind: "face"; ref: string; normal: THREE.Vector3; d0: number; flat: boolean };
@@ -1187,11 +1207,11 @@ function stepRequest(req: Omit<StepRequest, "seq">): Promise<StepReply> {
   });
 }
 /** Exact B-rep STEP; falls back to the faceted one (and says so) if OpenCascade can't do it. */
-async function exactStep(tree: CadDoc, title: string): Promise<{ blob: Blob; note?: string }> {
+async function exactStep(tree: CadDoc, title: string, out: Body[]): Promise<{ blob: Blob; note?: string }> {
   const r = await stepRequest({ doc: tree, format: "step" });
   if ("file" in r) return { blob: new Blob([r.file], { type: "model/step" }) };
   console.warn("exact STEP failed:", r.error);
-  return { blob: await exportBodies("step", bodies, title), note: `faceted: exact STEP failed (${r.error})` };
+  return { blob: await exportBodies("step", out, title), note: `faceted: exact STEP failed (${r.error})` };
 }
 /** DXF of flat-face outlines from the exact solid: the selected flat faces or parts, else every part. */
 async function exactDxf(tree: CadDoc): Promise<{ blob: Blob; note?: string }> {
@@ -1202,15 +1222,17 @@ async function exactDxf(tree: CadDoc): Promise<{ blob: Blob; note?: string }> {
 async function exportAs(id: ExportFormat["id"]) {
   closeExportMenu();
   if (!bodies.length) return void toast("Nothing to export yet");
+  const out = printable(doc, bodies);
+  if (!out.bodies.length) return void toast("Only reference parts here, and they aren't exported");
   const f = FORMATS.find((x) => x.id === id)!;
   const title = state?.name || "model";
   const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "model";
   const file = `${slug}-v${shownVersion}.${f.ext}`;
   let blob: Blob, note: string | undefined;
   try {
-    if (id === "step") ({ blob, note } = await exactStep(doc, title));
-    else if (id === "dxf") ({ blob, note } = await exactDxf(doc));
-    else blob = await exportBodies(id, bodies, title);
+    if (id === "step") ({ blob, note } = await exactStep(out.doc, title, out.bodies));
+    else if (id === "dxf") ({ blob, note } = await exactDxf(out.doc));
+    else blob = await exportBodies(id, out.bodies, title);
   } catch (err) {
     console.error(err);
     const why = id === "dxf" && err instanceof Error ? ` (${escapeHtml(err.message)})` : "";
@@ -1387,6 +1409,7 @@ $("#sectionPos").addEventListener("input", (e) => {
   needsRender = true;
 });
 $("#measureBtn").addEventListener("click", () => setMeasuring(!measuring));
+$("#clashBtn").addEventListener("click", () => setClashes(!clashLayer.on));
 $("#orthoBtn").addEventListener("click", () => setOrtho(!orthoOn));
 $("#unitBtn").addEventListener("click", cycleUnit);
 $("#treeBtn").addEventListener("click", () => setTreeOpen(!document.body.classList.contains("tree-open")));
@@ -1417,6 +1440,7 @@ addEventListener("keydown", (e) => {
     else if (selection.length) setSelection([]);
     else if (measuring) setMeasuring(false);
     else if (section.on) setSection(false);
+    else if (clashLayer.on) setClashes(false);
     else if (xray) setXray(false);
     else if (multi) (multi = false), renderSelBar();
   } else if (del && e.shiftKey) deleteModel();
@@ -1428,6 +1452,7 @@ addEventListener("keydown", (e) => {
   else if (e.code === "KeyS") setSection(!section.on);
   else if (e.code === "KeyP") setOrtho(!orthoOn), toast(orthoOn ? "Orthographic" : "Perspective", 700);
   else if (e.code === "KeyM") setMeasuring(!measuring);
+  else if (e.code === "KeyK") setClashes(!clashLayer.on);
   else if (e.code === "KeyU") cycleUnit();
   else if (e.code === "KeyB" && e.shiftKey) toggleAllFeatures();
   else if (e.code === "KeyB") setTreeOpen(!document.body.classList.contains("tree-open"));
@@ -1507,6 +1532,7 @@ function loop(now: number) {
   if (needsRender) {
     needsRender = false;
     section.group.visible = section.on && !bodiesHidden;
+    clashLayer.group.visible = clashLayer.on && !bodiesHidden;
     if (split) renderSplit(split);
     else renderer.render(scene, camera);
     updateTriad();

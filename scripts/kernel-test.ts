@@ -3,6 +3,7 @@
 import Module from "manifold-3d";
 import { build, type BuildResult } from "../src/geometry.ts";
 import { indexFacts, resolve } from "../src/facts.ts";
+import { clashWarning, clashes, interference, minGap, partSolids } from "../src/interference.ts";
 import { emptyDoc, schemaDoc, validate, parseRef, type CadDoc } from "../src/schema.ts";
 import { allIds, applyOps, canonical, diff, didYouMean, findFeature, type EditOp } from "../src/tree.ts";
 
@@ -291,6 +292,56 @@ check("too many arcs rejected", arcIssues({ id: "s", type: "extrude", height: 1,
 check("revolve arc across the axis rejected", arcIssues({ id: "s", type: "revolve", points: [[0, 0], [10, 0], [10, 10], [0, 10]], arcs: [null, null, null, 5] }).includes("parts[0].features[0].arcs"));
 check("arcs sort right after points", canonical(arcDoc.parts[1]).includes('"points":[[0,-10],[10,-10],[10,10],[0,10]],"arcs"'), canonical(arcDoc.parts[1]));
 
+
+// ---------------------------------------------------------------- interference
+section("interference");
+{
+  // 20 mm cube at the origin, a 10 x 10 x 10 box overlapping it by 5 mm in x, and a reference pin 3 mm clear of it.
+  const doc: CadDoc = { parts: [
+    { id: "block", features: [{ id: "block-body", type: "box", size: [20, 20, 20] }] },
+    { id: "lid", features: [{ id: "lid-body", type: "box", size: [10, 10, 10], position: [10, 0, 5] }] },
+    { id: "pin", reference: true, features: [{ id: "pin-body", type: "cylinder", diameter: 4, height: 10, position: [-15, 0, 0] }] },
+  ] };
+  const b = build(w, doc);
+  check("interference fixture builds", b.ok, b.errors);
+  const t0 = performance.now();
+  const cs = interference(w, b.bodies);
+  const ms = performance.now() - t0;
+  check("one clash", cs.length === 1, cs);
+  const c = cs[0];
+  check("clash pair", c && c.parts.join() === "block,lid", c?.parts);
+  check("clash volume 5x10x10", c && Math.abs(c.volume_mm3 - 500) < 1e-3, c?.volume_mm3);
+  check("clash refs name both parts' faces", c && c.refs.includes("block-body.right") && c.refs.includes("lid-body.left"), c?.refs);
+  check("clash bbox", c && JSON.stringify(c.bbox) === JSON.stringify({ min: [5, -5, 5], max: [10, 5, 15] }), c?.bbox);
+  check("clash warning", c && clashWarning(c).startsWith('parts "block" and "lid" overlap 500 mm³ ('), c && clashWarning(c));
+  const s = partSolids(w, b.bodies);
+  const lidX = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 0, 0, 1] as any; // lid moved +5 mm in x: just touching
+  check("placement clears the clash", clashes(s, { placements: { lid: lidX } }).length === 0);
+  check("placement halfway", Math.abs((clashes(s, { placements: { lid: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 2.5, 0, 0, 1] as any } })[0]?.volume_mm3 ?? 0) - 250) < 1e-3);
+  check("clash mesh on request", (clashes(s, { mesh: true })[0]?.mesh?.triVerts.length ?? 0) > 0);
+  check("part gap block-pin 3 mm", Math.abs((minGap(s, "block", "pin") ?? -1) - 3) < 1e-3, minGap(s, "block", "pin"));
+  check("part gap overlapping is 0", minGap(s, "block", "lid") === 0);
+  check("face gap block.left to pin side 3 mm", Math.abs((minGap(s, "block", "pin", ["block-body.left"], ["pin-body.side"]) ?? -1) - 3) < 1e-3, minGap(s, "block", "pin", ["block-body.left"], ["pin-body.side"]));
+  check("face gap block.right to pin side", Math.abs((minGap(s, "block", "pin", ["block-body.right"], ["pin-body"]) ?? -1) - 23) < 1e-3, minGap(s, "block", "pin", ["block-body.right"], ["pin-body"]));
+  check("face gap with placement", Math.abs((minGap(s, "block", "lid", ["block-body.top"], ["lid-body.bottom"], { lid: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 20, 1] as any }) ?? -1) - 5) < 1e-3);
+  check("no face matches -> null", minGap(s, "block", "pin", ["nope"]) === null);
+  s.delete();
+  check("touching parts don't clash", interference(w, build(w, { parts: [
+    { id: "a", features: [{ id: "a-box", type: "box", size: [10, 10, 10] }] },
+    { id: "b", features: [{ id: "b-box", type: "box", size: [10, 10, 10], position: [0, 0, 10] }] },
+  ] }).bodies).length === 0);
+  const nested = build(w, { parts: [
+    { id: "shell", features: [{ id: "shell-body", type: "box", size: [30, 30, 30] }] },
+    { id: "core", features: [{ id: "core-body", type: "box", size: [4, 4, 4], position: [0, 0, 10] }] },
+  ] });
+  const ns = partSolids(w, nested.bodies);
+  check("a part buried inside another clashes", Math.abs((clashes(ns)[0]?.volume_mm3 ?? 0) - 64) < 1e-3);
+  check("and its gap is 0, not the surface distance", minGap(ns, "shell", "core") === 0, minGap(ns, "shell", "core"));
+  check("its top is still 16 mm under the shell's top", Math.abs((minGap(ns, "shell", "core", ["shell-body.top"], ["core-body.top"]) ?? -1) - 16) < 1e-3, minGap(ns, "shell", "core", ["shell-body.top"], ["core-body.top"]));
+  ns.delete();
+  console.log(`  3 parts: interference ${ms.toFixed(1)} ms`);
+}
+
 // ---------------------------------------------------------------- perf
 section("perf");
 for (const [nx, ny] of [[4, 4], [10, 10], [15, 15]]) {
@@ -299,7 +350,10 @@ for (const [nx, ny] of [[4, 4], [10, 10], [15, 15]]) {
     { id: "holes", type: "hole", diameter: 4, at: "base.top", position: [-(nx - 1) * 5, -(ny - 1) * 5, 0], pattern: { grid: { count: [nx, ny], step: [10, 10] } } },
   ] }] };
   const t = performance.now(); const b = build(w, doc); const t1 = performance.now(); indexFacts(b); const t2 = performance.now();
-  console.log(`  ${nx * ny} holes: ${b.bodies[0]?.triRef.length} tris, build ${(t1 - t).toFixed(0)} ms, facts ${(t2 - t1).toFixed(0)} ms`);
+  // the same plate again, 2 mm up: a worst-case clash (every hole wall cuts the other plate)
+  const twin = build(w, { parts: [doc.parts[0], { id: "twin", features: doc.parts[0].features.map((f) => ({ ...f, id: `${f.id}-2`, ...(f.at ? { at: "base-2.top" } : { position: [0, 0, 2] }) })) as any }] });
+  const t3 = performance.now(); interference(w, twin.bodies); const t4 = performance.now();
+  console.log(`  ${nx * ny} holes: ${b.bodies[0]?.triRef.length} tris, build ${(t1 - t).toFixed(0)} ms, facts ${(t2 - t1).toFixed(0)} ms, interference of two ${(t4 - t3).toFixed(0)} ms`);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

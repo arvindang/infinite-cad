@@ -1,7 +1,8 @@
 // End-to-end check through a real MCP client: node scripts/smoke.mjs [baseUrl]
 // Plays the agent: creates a model, claims and writes it, follows links to faces and
 // features, makes scoped edits, renames and removes features, and checks locks,
-// version conflicts, history (diffs, restores), comments, notes, the REST API, the WebSocket and the trash.
+// version conflicts, history (diffs, restores), comments, notes, the REST API, the WebSocket, the trash,
+// and assemblies (interference, gaps between parts, reference parts).
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
@@ -357,6 +358,33 @@ const nobody = "zzzzzzzzzzzzzz";
 ok((await call("get_model", { link: `${base}/m/${nobody}` }, true)).startsWith("Model not found"), "an unknown model is not found");
 ok((await rest(`/api/models/${nobody}/comments`)).status === 404 && (await rest(`/api/models/${nobody}/notes`)).status === 404, "comments and notes of an unknown model are 404");
 ok((await rest(`/api/models/${nobody}`)).status === 404, "and looking it up created nothing");
+
+// 15. assemblies: interference between parts, clearance, reference parts
+const asm = await call("create_model", { name: "Enclosure", tree: { units: "mm", parts: [
+  { id: "case", features: [{ id: "case-shell", type: "box", size: [40, 40, 10] }] },
+  { id: "cover", features: [{ id: "cover-plate", type: "box", size: [30, 30, 4], position: [0, 0, 9] }] },
+  { id: "board", reference: true, features: [{ id: "board-pcb", type: "box", size: [20, 20, 2], position: [0, 0, -5] }] },
+] } });
+const asmLink = asm.model_link;
+ok(asm.interference?.length === 1 && asm.interference[0].parts.join() === "case,cover" && Math.abs(asm.interference[0].volume_mm3 - 900) < 0.01, "overlapping parts report interference with the overlap volume");
+ok(asm.interference[0].refs.includes("case-shell.top") && asm.interference[0].refs.includes("cover-plate.bottom") && asm.interference[0].bbox, "and the faces involved and the overlap's box");
+ok(asm.warnings.some((w) => w.startsWith('parts "case" and "cover" overlap 900 mm³ (') && w.includes("cover-plate.bottom")), "with one warning per clash");
+ok(!asm.interference.some((c) => c.parts.includes("board")), "a reference part is accepted and checked (clear of the case here)");
+const asmRead = await call("get_model", { link: asmLink });
+ok(asmRead.interference?.[0]?.volume_mm3 === asm.interference[0].volume_mm3 && asmRead.tree.parts[2].reference === true, "get_model reports interference too, and keeps reference: true");
+const apart = await call("edit_features", { link: asmLink, ops: [{ op: "update", id: "cover-plate", set: { position: [0, 0, 12] } }], base_version: asm.version, summary: "Lift the cover" });
+ok(!apart.interference && !apart.warnings.some?.((w) => w.includes("overlap")), "moving the parts apart clears it");
+const gap = await call("resolve", { link: `${asmLink}#case-shell.top,cover-plate.bottom,board` });
+const g1 = gap.gap_mm?.find((g) => g.between.join() === "case-shell.top,cover-plate.bottom");
+const g2 = gap.gap_mm?.find((g) => g.between.join() === "case-shell.top,board");
+ok(g1 && Math.abs(g1.mm - 2) < 0.01, `resolve on refs in two parts gives the gap between them (${g1?.mm} mm)`);
+ok(g2 && Math.abs(g2.mm - 13) < 0.01 && gap.gap_mm.length === 3, `face to whole part too (${g2?.mm} mm), one per pair in different parts`);
+ok(!(await call("resolve", { link: `${asmLink}#case-shell.top,case-shell.bottom` })).gap_mm, "refs in the same part get no gap");
+const badRef = await call("write_model", { link: asmLink, tree: { units: "mm", parts: [
+  { id: "case", features: [{ id: "case-shell", type: "box", size: [40, 40, 10] }] },
+  { id: "board", reference: true, print: { down: "board-pcb.bottom" }, features: [{ id: "board-pcb", type: "box", size: [20, 20, 2] }] },
+] }, base_version: apart.saved.version }, true);
+ok(/reference part isn't printed/.test(badRef), "a reference part can't have print");
 
 ws.close();
 await client.close();

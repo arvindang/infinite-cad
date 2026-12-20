@@ -3,6 +3,7 @@
 import * as THREE from "three";
 import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
 import type { Body } from "./mesh";
+import type { CadDoc } from "../src/schema.ts";
 
 export interface ExportFormat {
   id: "stl" | "3mf" | "step" | "dxf" | "glb" | "obj";
@@ -19,6 +20,13 @@ export const FORMATS: ExportFormat[] = [
   { id: "obj", label: "OBJ", ext: "obj", note: "Mesh tools · mm" },
   { id: "dxf", label: "DXF", ext: "dxf", note: "Laser, waterjet, router · flat face outline, mm" },
 ];
+
+/** What every export writes: the tree and bodies without reference parts (mating bodies are never exported). */
+export function printable(doc: CadDoc, bodies: Body[]): { doc: CadDoc; bodies: Body[] } {
+  const ref = new Set(doc.parts.filter((p) => p.reference).map((p) => p.id));
+  if (!ref.size) return { doc, bodies };
+  return { doc: { ...doc, parts: doc.parts.filter((p) => !ref.has(p.id)) }, bodies: bodies.filter((b) => !ref.has(b.id)) };
+}
 
 export async function exportBodies(fmt: Exclude<ExportFormat["id"], "dxf">, bodies: Body[], name: string): Promise<Blob> {
   switch (fmt) {

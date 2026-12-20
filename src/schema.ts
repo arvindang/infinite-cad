@@ -114,7 +114,7 @@ export function emptyDoc(): CadDoc {
   return { units: "mm", parts: [] };
 }
 
-/** The tree format in brief, for the MCP CONTRACT and create_model. Keep it under ~1.5 KB. */
+/** The tree format in brief, for the MCP CONTRACT and create_model. Keep it under ~3 KB. */
 export function schemaDoc(): string {
   return `Tree: {"units":"mm","parts":[{"id","name"?,"features":[...]}]}. Each part is one solid. Ids: lowercase slugs, unique in the file.
 Features build in order. The first starts the part; later ones apply "op": "union" (default), "subtract" or "intersect" ("hole" always subtracts).

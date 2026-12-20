@@ -85,13 +85,15 @@ Viewer (web/) ──► /api/models/:id/...  ──►  CadModel Durable Object 
 |---|---|
 | Click / Shift-click / Option-click | Pick a face / add or remove / its instance or feature (whole features and parts: the Features panel) |
 | ⌘C | Copy the link to the selection |
-| Esc | Step back: close the popover, compare, comment mode, the side panel, a past version; then clear hover and the selection |
+| Esc | Step back: close the popover, compare, comment mode, the side panel, a past version; then clear hover and the selection, then show every part again after Isolate |
 | Tab / Shift+Tab | Step through features |
 | B / Shift+B | Features panel / expand or collapse every feature's faces |
 | F / Shift+1 | Fit the selection / the whole model (also the View menu) |
 | 1–7 | Front, back, left, right, top, bottom, iso (also the View menu); 1–6 switch to orthographic |
 | P | Perspective / orthographic |
 | Axis triad (bottom right) | Shows which way X (red), Y (green) and Z (blue) point; click an end to look along it (same as 1–6) |
+| V / Shift+V | Arrangement, forward / back: Assembled, Exploded (parts move apart along their `explode` direction, else away from the middle; the slider sets how far), Plate (printed parts laid out on the print bed with their copies, reference parts hidden). The link keeps it (`?arr=exploded&ex=0.6`, `?arr=plate`). Picking, comments and Measure follow the moved parts; Section works in Assembled only |
+| I | Isolate: show only the parts the selection is on; again (or Esc) shows every part. The link keeps it (`?iso=lid,base`) |
 | X | X-ray |
 | S / Shift+S | Section: cut the model open to see inside (along the axis you're looking down most, or the selected face: parallel to a flat face, through the axis of a hole) / flip to the other half. The bar picks X, Y, Z or Face and slides the cut, with its position in the current units |
 | M | Measure: every part's X/Y/Z, hole Ø and circular patterns' pitch circles; with a selection, only its dimensions (a selected circular pattern shows its pitch circle even outside Measure) |

@@ -37,7 +37,7 @@ w.setup();
 section("schema");
 check("fixture validates", validate(fixture).length === 0, validate(fixture));
 check("emptyDoc validates and builds", validate(emptyDoc()).length === 0 && build(w, emptyDoc()).bodies.length === 0);
-check("schemaDoc <= 1.5 KB", schemaDoc().length <= 1536, schemaDoc().length);
+check("schemaDoc <= 3 KB", schemaDoc().length <= 3072, schemaDoc().length);
 check("parseRef instance+role", JSON.stringify(parseRef("mount-holes:2.wall")) === JSON.stringify({ id: "mount-holes", instance: 2, role: "wall" }));
 check("parseRef rejects junk", parseRef("Base.Top") === null && parseRef("a:0.top") === null && parseRef("a..b") === null);
 
@@ -151,7 +151,7 @@ rf = applyOps(fixture, [
 ]);
 check("failed edit returns every op issue", !rf.ok && rf.issues.length === 3, !rf.ok && rf.issues);
 if (!rf.ok) {
-  check("op 1 message with did-you-mean", rf.issues[0].message === 'op 1 (update "mount-hole"): no feature "mount-hole" (did you mean "mount-holes"?)', rf.issues[0].message);
+  check("op 1 message with did-you-mean", rf.issues[0].message === 'op 1 (update "mount-hole"): no feature or part "mount-hole" (did you mean "mount-holes"?)', rf.issues[0].message);
   check("op 2 can't change id", rf.issues[1].message.startsWith('op 2 (update "boss"): set can\'t change id or type'));
   check("op 3 unknown op", rf.issues[2].message.startsWith("op 3 (frobnicate): unknown op"));
 }

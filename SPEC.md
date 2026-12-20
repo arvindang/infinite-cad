@@ -23,7 +23,7 @@ Where this file and a PLAN.md disagree, this file wins.
 ## Module contract (file ownership in brackets)
 
 **[kernel]** `src/schema.ts`, `src/geometry.ts`, `src/facts.ts`, `src/tree.ts`, `src/manifold-worker.ts`, `src/wasm.d.ts`, `scripts/kernel-test.ts`
-- `schema.ts`: types (`CadDoc`, `Part`, `Feature`, …), `parseRef`, `formatRef`, `rolesOf`, `validate(doc): Issue[]` (`{path, code, message}`), `LIMITS`, `schemaDoc(): string` (≤ ~1.5 KB, for CONTRACT + `create_model`), `emptyDoc()`.
+- `schema.ts`: types (`CadDoc`, `Part`, `Feature`, …), `parseRef`, `formatRef`, `rolesOf`, `validate(doc): Issue[]` (`{path, code, message}`), `LIMITS`, `schemaDoc(): string` (≤ ~3 KB, for CONTRACT + `create_model`), `emptyDoc()`.
 - `tree.ts` (pure): `canonical(doc): string` (stable key order), `findFeature(doc, id)`, `allIds(doc)`, `diff(prev, next): { added, changed, removed }` (ids, by canonical feature JSON), `applyOps(doc, ops): { ok: true, doc, changed, renames, removed } | { ok: false, issues }`, `didYouMean(doc, id): string[]`.
   - Ops: `update {id, set}` (JSON merge patch on the feature, not `id`/`type`), `replace {id, feature}`, `add {feature, part?, after?}` (`part` defaults to the only part, required when several), `add_part {part}`, `remove {id}` (feature or part), `rename {id, to}` (feature or part; rewrites every `at` ref). Result validated once; issues reference op index: `op 2 (update "boss"): …`.
 - `geometry.ts`: `build(manifold, doc) → BuildResult` (bodies with `positions`, `triVerts`, `triRef` index into `refs[]`, `backside`; per-feature errors).

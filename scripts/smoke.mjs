@@ -358,6 +358,40 @@ ok((await call("get_model", { link: `${base}/m/${nobody}` }, true)).startsWith("
 ok((await rest(`/api/models/${nobody}/comments`)).status === 404 && (await rest(`/api/models/${nobody}/notes`)).status === 404, "comments and notes of an unknown model are 404");
 ok((await rest(`/api/models/${nobody}`)).status === 404, "and looking it up created nothing");
 
+// 15. color, material and print setup
+const printed = (await call("create_model", { name: "Smoke print plate" })).model_link;
+const plateTree = {
+  units: "mm",
+  parts: [
+    {
+      id: "bracket", color: "#3e7bfa", material: "petg", print: { down: "wall.back" },
+      features: [{ id: "floor", type: "box", size: [60, 40, 4] }, { id: "wall", type: "box", size: [60, 4, 30], position: [0, 18, 4] }],
+    },
+    { id: "pin", color: "#888888", material: "steel", print: { down: "pin-body.bottom", qty: 3 }, features: [{ id: "pin-body", type: "cylinder", diameter: 10, height: 20 }] },
+    {
+      id: "tee", material: "special", density: 2, print: { down: "stem.bottom", spin: 90 },
+      features: [{ id: "stem", type: "box", size: [10, 10, 20], position: [100, 0, 0] }, { id: "cap", type: "box", size: [40, 10, 4], at: "stem.top" }],
+    },
+    { id: "spacer", features: [{ id: "ring", type: "cylinder", diameter: 12, height: 3, position: [0, -60, 0] }] },
+  ],
+};
+const pw = await call("write_model", { link: printed, tree: plateTree, summary: "Parts with colors, materials and print faces" });
+const ps = Object.fromEntries(pw.parts.map((p) => [p.id, p]));
+ok(ps.bracket.material === "petg" && Math.abs(ps.bracket.mass_g - (ps.bracket.volume_mm3 * 1.27) / 1000) < 0.01, `mass from material: bracket ${ps.bracket.mass_g} g of PETG`);
+ok(Math.abs(ps.tee.mass_g - (ps.tee.volume_mm3 * 2) / 1000) < 0.01 && ps.spacer.mass_g === undefined, "an explicit density gives mass; no material, no mass");
+ok([...ps.bracket.print.size].sort((a, b) => a - b).join() === "34,40,60" && ps.bracket.print.size[2] === 40 && ps.bracket.print.fits, `the bracket lies on its back: ${ps.bracket.print.size.join(" × ")} mm`);
+ok(ps.bracket.print.overhang_area_mm2 === 0 && Math.abs(ps.tee.print.overhang_area_mm2 - 300) < 1, `overhangs: none on the bracket, ${ps.tee.print.overhang_area_mm2} mm² under the tee's cap`);
+ok(ps.tee.print.size[0] === 10 && ps.tee.print.size[1] === 40, "print.spin turns the footprint");
+ok(pw.warnings.some((w) => w.startsWith("spacer:") && w.includes("no print face")) && !pw.warnings.some((w) => w.startsWith("pin:")), "a printable part without a print face is warned about once another has one");
+const recolor = await call("edit_features", { link: printed, ops: [{ op: "update", id: "spacer", set: { color: "#ff6600", material: "tpu" } }] });
+ok(recolor.saved.changed.join() === "spacer" && recolor.parts.find((p) => p.id === "spacer").mass_g > 0, "update on a part sets its color and material");
+ok((await (await rest(`/api/models/${printed.split("/").pop()}`)).json()).tree.parts.find((p) => p.id === "spacer").color === "#ff6600", "the color is in the tree");
+const badDown = await call("edit_features", { link: printed, ops: [{ op: "update", id: "pin", set: { print: { down: "pin-body.side" } } }] }, true);
+ok(badDown.includes("is not a flat face"), "a curved print.down is rejected");
+ok((await call("edit_features", { link: printed, ops: [{ op: "update", id: "pin", set: { print: { down: "floor.bottom" } } }] }, true)).includes('no feature "floor" in this part'), "a print.down on another part is rejected");
+ok((await call("edit_features", { link: printed, ops: [{ op: "update", id: "pin", set: { color: "blue" } }] }, true)).includes('color must be "#rrggbb"'), "a bad color is rejected");
+await rest(`/api/models/${printed.split("/").pop()}`, "DELETE");
+
 ws.close();
 await client.close();
 console.log(`\nAll ${passed} checks passed against ${base}`);

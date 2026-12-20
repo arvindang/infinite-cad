@@ -3,9 +3,11 @@
 import * as THREE from "three";
 import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
 import type { Body } from "./mesh";
+import type { CadDoc } from "../src/schema.ts";
+import { type PlateLayout, plateLayout } from "../src/plate.ts";
 
 export interface ExportFormat {
-  id: "stl" | "3mf" | "step" | "dxf" | "glb" | "obj";
+  id: "stl" | "3mf" | "step" | "dxf" | "glb" | "obj" | "plate";
   label: string;
   ext: string;
   note: string;
@@ -18,16 +20,34 @@ export const FORMATS: ExportFormat[] = [
   { id: "glb", label: "GLB", ext: "glb", note: "Web, AR, Blender · metres, Y up" },
   { id: "obj", label: "OBJ", ext: "obj", note: "Mesh tools · mm" },
   { id: "dxf", label: "DXF", ext: "dxf", note: "Laser, waterjet, router · flat face outline, mm" },
+  { id: "plate", label: "Plate 3MF", ext: "plate.3mf", note: "Print bed · on print faces, with copies" },
 ];
 
-export async function exportBodies(fmt: Exclude<ExportFormat["id"], "dxf">, bodies: Body[], name: string): Promise<Blob> {
+/** Part colors by id, for the formats that carry them. */
+type Colors = Map<string, string>;
+const colorsOf = (doc?: CadDoc): Colors => new Map((doc?.parts ?? []).filter((p) => p.color).map((p) => [p.id, p.color!.toLowerCase()]));
+const DEFAULT_COLOR = "#c4c7cc";
+
+/** `doc` gives part colors (3MF, GLB, OBJ) and, for the plate, materials and print setup. */
+export async function exportBodies(fmt: Exclude<ExportFormat["id"], "dxf" | "plate">, bodies: Body[], name: string, doc?: CadDoc): Promise<Blob> {
   switch (fmt) {
     case "stl": return toStl(bodies);
-    case "3mf": return to3mf(bodies);
+    case "3mf": return to3mf(bodies, doc);
     case "step": return toStep(bodies, name);
-    case "glb": return toGlb(bodies, name);
-    case "obj": return toObj(bodies, name);
+    case "glb": return toGlb(bodies, name, colorsOf(doc));
+    case "obj": return toObj(bodies, name, colorsOf(doc));
   }
+}
+
+/**
+ * The print plate as a 3MF: one object per part, one build item per copy, placed by plateLayout()
+ * with the bed's corner at the origin (where slicers put it). `note` says what didn't fit.
+ */
+export function exportPlate(bodies: Body[], doc: CadDoc): { blob: Blob; note?: string; layout: PlateLayout } {
+  const layout = plateLayout(doc, { bodies: bodies.map((b) => b.source) });
+  const blob = to3mf(bodies, doc, layout);
+  const note = layout.overflow.length ? `didn't fit the ${layout.bed[0]}×${layout.bed[1]} mm bed: ${layout.overflow.join(", ")}` : undefined;
+  return { blob, note, layout };
 }
 
 /** Binary STL of the given bodies, in mm. */
@@ -55,14 +75,16 @@ function toStl(bodies: Body[]): Blob {
   return new Blob([buf], { type: "model/stl" });
 }
 
-/** Wavefront OBJ, one object per part, shared vertices, mm. */
-function toObj(bodies: Body[], name: string): Blob {
+/** Wavefront OBJ, one object per part, shared vertices, mm. Colored parts get vertex colors (v x y z r g b). */
+function toObj(bodies: Body[], name: string, colors: Colors): Blob {
   const out: string[] = [`# ${ascii(name)} · Infinite CAD · units mm`];
   let base = 1;
   for (const { id, source: m } of bodies) {
     out.push(`o ${ascii(id) || "part"}`);
     const p = m.positions;
-    for (let i = 0; i < p.length; i += 3) out.push(`v ${num(p[i])} ${num(p[i + 1])} ${num(p[i + 2])}`);
+    const hex = colors.get(id);
+    const rgb = hex ? ` ${[1, 3, 5].map((i) => num(parseInt(hex.slice(i, i + 2), 16) / 255)).join(" ")}` : "";
+    for (let i = 0; i < p.length; i += 3) out.push(`v ${num(p[i])} ${num(p[i + 1])} ${num(p[i + 2])}${rgb}`);
     const ix = m.triVerts;
     for (let t = 0; t < ix.length; t += 3) out.push(`f ${ix[t] + base} ${ix[t + 1] + base} ${ix[t + 2] + base}`);
     base += p.length / 3;
@@ -70,18 +92,44 @@ function toObj(bodies: Body[], name: string): Blob {
   return new Blob([out.join("\n") + "\n"], { type: "model/obj" });
 }
 
-/** 3MF: one object per part, millimetres. A stored (uncompressed) zip. */
-function to3mf(bodies: Body[]): Blob {
+/**
+ * 3MF: one object per part, millimetres. A stored (uncompressed) zip. When any part has a color or
+ * material, a core basematerials group gives every object a base (name = material or part id,
+ * displaycolor = its color), which is what slicers read. With a plate layout, one build item per
+ * placement, its transform shifted so the bed's corner is the origin.
+ */
+function to3mf(bodies: Body[], doc?: CadDoc, plate?: PlateLayout): Blob {
   const objects: string[] = [];
   const items: string[] = [];
+  const byId = new Map((doc?.parts ?? []).map((p) => [p.id, p]));
+  const colored = bodies.some((b) => byId.get(b.id)?.color || byId.get(b.id)?.material);
+  const MAT = bodies.length + 1; // resource id of the basematerials group
+  const bases: string[] = [];
+  const objectOf = new Map<string, number>();
   bodies.forEach(({ id, source: m }, k) => {
     const p = m.positions, ix = m.triVerts;
     const verts: string[] = [], tris: string[] = [];
     for (let i = 0; i < p.length; i += 3) verts.push(`<vertex x="${num(p[i])}" y="${num(p[i + 1])}" z="${num(p[i + 2])}"/>`);
     for (let t = 0; t < ix.length; t += 3) tris.push(`<triangle v1="${ix[t]}" v2="${ix[t + 1]}" v3="${ix[t + 2]}"/>`);
-    objects.push(`<object id="${k + 1}" name="${xml(id)}" type="model"><mesh><vertices>${verts.join("")}</vertices><triangles>${tris.join("")}</triangles></mesh></object>`);
-    items.push(`<item objectid="${k + 1}"/>`);
+    let pid = "";
+    if (colored) {
+      const part = byId.get(id);
+      pid = ` pid="${MAT}" pindex="${bases.length}"`;
+      bases.push(`<base name="${xml(part?.material ?? id)}" displaycolor="${(part?.color ?? DEFAULT_COLOR).toUpperCase()}FF"/>`);
+    }
+    objects.push(`<object id="${k + 1}" name="${xml(id)}" type="model"${pid}><mesh><vertices>${verts.join("")}</vertices><triangles>${tris.join("")}</triangles></mesh></object>`);
+    objectOf.set(id, k + 1);
+    if (!plate) items.push(`<item objectid="${k + 1}"/>`);
   });
+  for (const pl of plate?.placements ?? []) {
+    const o = objectOf.get(pl.part);
+    if (!o) continue;
+    const m = pl.matrix, dx = plate!.bed[0] / 2, dy = plate!.bed[1] / 2;
+    // 3MF matrices are row-vector 3x4: the columns of ours, then the translation.
+    const t = [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10], m[12] + dx, m[13] + dy, m[14]].map(num).join(" ");
+    items.push(`<item objectid="${o}" transform="${t}"/>`);
+  }
+  if (colored) objects.unshift(`<basematerials id="${MAT}">${bases.join("")}</basematerials>`);
   const model = `<?xml version="1.0" encoding="UTF-8"?>
 <model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
 <metadata name="Application">Infinite CAD</metadata>
@@ -96,20 +144,28 @@ function to3mf(bodies: Body[]): Blob {
 }
 
 /** GLB in glTF's conventions (metres, Y up), one node per part. */
-async function toGlb(bodies: Body[], name: string): Promise<Blob> {
+async function toGlb(bodies: Body[], name: string, colors: Colors): Promise<Blob> {
   const root = new THREE.Group();
   root.name = name;
   root.rotation.x = -Math.PI / 2; // Z up -> Y up
   root.scale.setScalar(0.001); // mm -> m
-  const material = new THREE.MeshStandardMaterial({ color: 0xc4c7cc, roughness: 0.85, metalness: 0 });
-  material.name = "part";
+  const materials = new Map<string, THREE.MeshStandardMaterial>(); // one per color
+  const materialFor = (hex: string) => {
+    let m = materials.get(hex);
+    if (!m) {
+      m = new THREE.MeshStandardMaterial({ color: hex, roughness: 0.85, metalness: 0 });
+      m.name = hex === DEFAULT_COLOR ? "part" : `part-${hex.slice(1)}`;
+      materials.set(hex, m);
+    }
+    return m;
+  };
   const geos: THREE.BufferGeometry[] = [];
   for (const b of bodies) {
     const g = new THREE.BufferGeometry();
     g.setAttribute("position", b.mesh.geometry.attributes.position);
     g.setAttribute("normal", b.mesh.geometry.attributes.normal);
     geos.push(g);
-    const mesh = new THREE.Mesh(g, material);
+    const mesh = new THREE.Mesh(g, materialFor(colors.get(b.id) ?? DEFAULT_COLOR));
     mesh.name = b.id;
     root.add(mesh);
   }
@@ -118,7 +174,7 @@ async function toGlb(bodies: Body[], name: string): Promise<Blob> {
     return new Blob([glb], { type: "model/gltf-binary" });
   } finally {
     for (const g of geos) g.dispose();
-    material.dispose();
+    for (const m of materials.values()) m.dispose();
   }
 }
 

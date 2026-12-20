@@ -13,6 +13,13 @@ export function formatLength(mm: number, unit: Unit): string {
   return `${trim(mm, 2)} mm`;
 }
 
+/** Grams in the units' own system: g/kg for mm and m, oz/lb for inches. */
+export function formatMass(g: number, unit: Unit): string {
+  const trim = (x: number, d: number) => String(Number(x.toFixed(d)));
+  if (unit === "in") return g >= 453.592 ? `${trim(g / 453.592, 2)} lb` : `${trim(g / 28.3495, 2)} oz`;
+  return g >= 1000 ? `${trim(g / 1000, 3)} kg` : `${trim(g, g < 10 ? 2 : 1)} g`;
+}
+
 export interface Dim {
   from: THREE.Vector3; // the dimension line
   to: THREE.Vector3;

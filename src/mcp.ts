@@ -6,10 +6,11 @@ import { links, newModelId, parseLink } from "./ids.ts";
 import { clientFromUserAgent, countryOf, track } from "./analytics.ts";
 import { type Alias, type CommentAuthor, type CommitResult, ToolError, checkTree } from "./model-file.ts";
 import type { FactsSnapshot, ModelNotes, Thread, VersionDiff } from "./collab.ts";
-import { type CadDoc, type Vec3, defaultOp, instanceCount, parseRef, formatRef, rolesOf, schemaDoc } from "./schema.ts";
+import { type CadDoc, type Vec3, defaultOp, densityOf, instanceCount, parseRef, formatRef, rolesOf, schemaDoc } from "./schema.ts";
 import { type EditOp, allIds, didYouMean, findFeature, refProblem } from "./tree.ts";
 import { compareFacts, dependencies, resolve as resolveRef } from "./facts.ts";
 import { type Built, buildFor, buildWarnings, factsFor, snapshotOf } from "./built.ts";
+import { printFacts, printWarnings } from "./plate.ts";
 
 /**
  * The whole contract is structural. It says how models, ids and links work,
@@ -100,6 +101,9 @@ const partStats = (doc: CadDoc, b: Built | null) =>
             ...(s.components > 1 ? { components: s.components } : {}),
           }
         : {}),
+      ...(p.material ? { material: p.material } : {}),
+      ...(s && densityOf(p) != null ? { mass_g: round((s.volume * densityOf(p)!) / 1000) } : {}),
+      ...(s && p.print && b ? { print: printFacts(p, b.res) } : {}),
     };
   });
 
@@ -185,7 +189,7 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
       (o) =>
         `This write removed ${o.ref}, which has an open comment (${L.comment(modelId, o.threadId)}): "${o.excerpt}". If that was the fix, reply and resolve it with comment; otherwise put it back (or rename instead of removing) so the comment stays pinned.`,
     );
-    const warnings = [...orphans, ...r.warnings, ...buildWarnings(b)];
+    const warnings = [...orphans, ...r.warnings, ...buildWarnings(b), ...printWarnings(r.tree, b?.res ?? null)];
     ev.warnings = warnings.length;
     const ids = [...r.added, ...r.changed];
     return text({
@@ -362,7 +366,7 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
       }
       const tree = state.tree as CadDoc;
       const b = await buildFor(id, state.version, tree);
-      const warnings = buildWarnings(b);
+      const warnings = [...buildWarnings(b), ...printWarnings(tree, b?.res ?? null)];
       ev.warnings = warnings.length;
       return text({
         model_link: L.model(id),
@@ -394,7 +398,7 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
       const t = (await stub.getTree(a.version)) as { version: number; tree: CadDoc };
       if (a.version !== undefined) ev.detail = "old_version";
       const b = await buildFor(modelId, t.version, t.tree);
-      const warnings = buildWarnings(b);
+      const warnings = [...buildWarnings(b), ...printWarnings(t.tree, b?.res ?? null)];
       const [page, open, notes] = await Promise.all([stub.listVersions({ limit: 10 }), stub.listThreads({ status: "open" }), stub.getNotes()]);
       const history = page.versions;
       const empty = t.tree.parts.length === 0;

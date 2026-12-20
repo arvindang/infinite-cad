@@ -133,5 +133,25 @@ check("DXF: parts laid out side by side from the origin", Math.min(...xs) >= -1e
 console.log(`  DXF ${(dxf.length / 1024).toFixed(1)} KB, ${codes.filter(([a]) => a === "0").length - 1} records`);
 dispose();
 
-console.log(`\n${passed} passed, ${failed} failed`);
+// ---- params: the exact rebuild reads the concrete (resolved) features, not the expressions
+{
+  const pdoc = {
+    units: "mm",
+    params: { t: 4, d: "t * 2", n: 5, r: "d + 2" },
+    parts: [{ id: "spacer", features: [
+      { id: "disc", type: "extrude", points: [[-20, -10], [20, -10], [20, 10], [-20, 10]], arcs: [null, "r + 8", null, "r + 8"], height: "t" },
+      { id: "pins", type: "cylinder", diameter: "d / 2", height: "t", at: "disc.top", position: ["-2 * d", 0, 0], pattern: { linear: { count: "n", step: ["d", 0, 0] } } },
+      { id: "bore", type: "hole", diameter: "max(3, t - 1)", at: "disc.top", position: [0, 6, 0] },
+    ] }],
+  } as unknown as CadDoc;
+  const pb = build(w, pdoc);
+  check("params model builds", pb.ok && pb.features.pins.instances.length === 5, pb.issues.length ? pb.issues : pb.errors);
+  const { parts: pp, dispose: pdispose } = buildBrep(pdoc, pb);
+  const sp = pp[0];
+  check("params model rebuilds exactly", !!sp && Math.abs(sp.volume - sp.meshVolume) / sp.meshVolume < 0.02, sp && { exact: sp.volume, mesh: sp.meshVolume });
+  check("params model writes STEP", (await stepOf(pp).text()).includes("CYLINDRICAL_SURFACE"));
+  pdispose();
+}
+
+console.log(`\n${passed}, ${failed} failed`);
 process.exit(failed ? 1 : 0);

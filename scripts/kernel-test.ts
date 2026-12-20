@@ -4,7 +4,8 @@ import Module from "manifold-3d";
 import { build, type BuildResult } from "../src/geometry.ts";
 import { indexFacts, resolve } from "../src/facts.ts";
 import { emptyDoc, schemaDoc, validate, parseRef, type CadDoc } from "../src/schema.ts";
-import { allIds, applyOps, canonical, diff, didYouMean, findFeature, type EditOp } from "../src/tree.ts";
+import { allIds, applyOps, canonical, diff, didYouMean, findFeature, propertyDiff, type EditOp } from "../src/tree.ts";
+import { evalExpr, paramUsers, resolveParams } from "../src/params.ts";
 
 let passed = 0, failed = 0;
 function check(name: string, cond: unknown, detail?: unknown) {
@@ -162,7 +163,7 @@ if (!rf.ok) for (const i of rf.issues) console.log(`  ${i.message}`);
 
 // diff
 const d = diff(fixture, (applyOps(fixture, [{ op: "update", id: "boss", set: { height: 12 } }, { op: "remove", id: "lid" }, { op: "add", feature: { id: "rib", type: "box", size: [1, 1, 1] }, part: "bracket" }]) as { doc: CadDoc }).doc);
-check("diff", JSON.stringify(d) === '{"added":["rib"],"changed":["boss"],"removed":["lid","lid-plate"]}', d);
+check("diff", JSON.stringify(d) === '{"added":["rib"],"changed":["boss"],"removed":["lid","lid-plate"],"params":[]}', d);
 
 // ---------------------------------------------------------------- build + provenance
 section("build");
@@ -290,6 +291,94 @@ check("arc radius must be a number", arcIssues({ id: "s", type: "extrude", heigh
 check("too many arcs rejected", arcIssues({ id: "s", type: "extrude", height: 1, points: [[0, 0], [10, 0], [10, 10]], arcs: [null, null, null, 5] }).includes("parts[0].features[0].arcs"));
 check("revolve arc across the axis rejected", arcIssues({ id: "s", type: "revolve", points: [[0, 0], [10, 0], [10, 10], [0, 10]], arcs: [null, null, null, 5] }).includes("parts[0].features[0].arcs"));
 check("arcs sort right after points", canonical(arcDoc.parts[1]).includes('"points":[[0,-10],[10,-10],[10,10],[0,10]],"arcs"'), canonical(arcDoc.parts[1]));
+
+// ---------------------------------------------------------------- params
+section("params");
+{
+  const ev = (s: string, v: Record<string, number> = {}) => { const r = evalExpr(s, v); return r.ok ? r.value : r.message; };
+  check("precedence", ev("1 + 2 * 3") === 7 && ev("(1 + 2) * 3") === 9 && ev("10 - 4 - 3") === 3 && ev("8 / 4 / 2") === 1);
+  check("unary minus", ev("-2 * -3") === 6 && ev("-(1 + 2)") === -3 && ev("2 - -1") === 3);
+  check("functions and pi", ev("min(3, 1, 2)") === 1 && ev("max(1, 4)") === 4 && ev("round(2.5)") === 3 && ev("sqrt(16)") === 4 && Math.abs((ev("pi") as number) - Math.PI) < 1e-12);
+  check("decimals and exponents", ev("1.5 + .5") === 2 && ev("1e2") === 100);
+  check("names", ev("wall * 2 + bolt_d", { wall: 3, bolt_d: 5 }) === 11);
+  check("unknown name suggests", ev("wal", { wall: 3 }) === 'unknown param "wal" (did you mean "wall"?)', ev("wal", { wall: 3 }));
+  check("syntax errors", typeof ev("1 +") === "string" && typeof ev("(1") === "string" && typeof ev("1 2") === "string" && typeof ev("2 ** 3") === "string" && typeof ev("a.b") === "string");
+  check("division by zero", ev("1 / (2 - 2)") === "division by zero");
+  check("unknown function", String(ev("cos(1)")).startsWith('unknown function "cos"'));
+  check("arity", String(ev("round(1, 2)")).includes("takes 1 argument") && String(ev("min()")).includes("at least 1"));
+  check("no code paths", typeof ev("constructor") === "string" && typeof ev("__proto__") === "string" && typeof ev("this") === "string");
+
+  const pdoc: CadDoc = {
+    units: "mm",
+    params: { lip: "wall * 2", wall: 3, n: 4, pitch: "60 / (n - 1)" },
+    parts: [{ id: "tray", features: [
+      { id: "base", type: "box", size: [80, 40, "wall"] as any },
+      { id: "rim", type: "box", size: [80, 40, "lip"] as any, at: "base.top" },
+      { id: "pegs", type: "cylinder", diameter: "wall + 1" as any, height: 5, at: "rim.top", position: [-30, 0, 0], pattern: { linear: { count: "n" as any, step: ["pitch", 0, 0] as any } } },
+      { id: "plain", type: "box", size: [5, 5, 5], position: [0, 0, -10] },
+    ] }],
+  };
+  const pr = resolveParams(pdoc);
+  check("params resolve in dependency order", pr.issues.length === 0 && pr.values.lip === 6 && pr.values.pitch === 20, pr.issues);
+  check("concrete tree has numbers", JSON.stringify((pr.doc.parts[0].features[2] as any).pattern) === '{"linear":{"count":4,"step":[20,0,0]}}' && (pr.doc.parts[0].features[0] as any).size[2] === 3);
+  check("stored tree untouched", (pdoc.parts[0].features[0] as any).size[2] === "wall");
+  check("drivenBy paths", JSON.stringify(pr.drivenBy.pegs) === '{"diameter":"wall + 1","pattern.linear.count":"n","pattern.linear.step[0]":"pitch"}', pr.drivenBy);
+  check("uses are transitive", JSON.stringify(pr.uses.wall) === '["base","rim","pegs"]' && JSON.stringify(pr.uses.n) === '["pegs"]' && JSON.stringify(pr.uses.lip) === '["rim"]', pr.uses);
+  check("no params: same object, no clone", resolveParams(fixture).doc === fixture);
+  check("params doc validates", validate(pdoc).length === 0, validate(pdoc));
+  const pb = build(w, pdoc);
+  check("params doc builds", pb.ok && pb.features.pegs.instances.length === 4 && pb.doc !== pdoc, pb.errors);
+  check("params build volume", Math.abs(pb.parts.tray.volume - (80 * 40 * 9 + 4 * Math.PI * 2 * 2 * 5 + 125)) / pb.parts.tray.volume < 0.01, pb.parts.tray.volume);
+  const pf = indexFacts(pb);
+  const pegs = resolve(pdoc, pb, pf, "pegs") as Record<string, any>;
+  check("resolve: params on a feature", pegs.params?.diameter?.expr === "wall + 1" && pegs.params?.diameter?.value === 4 && pegs.source.diameter === "wall + 1", pegs.params);
+  const rimTop = resolve(pdoc, pb, pf, "rim.top") as Record<string, any>;
+  check("resolve: params on a face", rimTop.params?.["size[2]"]?.value === 6 && Math.abs(rimTop.centroid[2] - 9) < 1e-6, rimTop.params);
+  check("resolve: none on a plain feature", (resolve(pdoc, pb, pf, "plain") as Record<string, any>).params === undefined);
+
+  const iss = (d: unknown) => validate(d as CadDoc);
+  const one = (f: Record<string, unknown>, params?: Record<string, unknown>) => iss({ ...(params ? { params } : {}), parts: [{ id: "p", features: [{ id: "base", type: "box", ...f }] }] });
+  const typo = one({ size: [10, "width/2 + wal", 3] }, { wall: 3, width: 20 });
+  check("typo names feature, field and expression", typo.length === 1 && typo[0].code === "bad_expr" && typo[0].path === "parts[0].features[0].size[1]"
+    && typo[0].message === 'box "base": size[1] "width/2 + wal": unknown param "wal" (did you mean "wall"?)', typo);
+  check("no params declared", one({ size: [10, 10, "wall"] })[0]?.message.includes("has no params"), one({ size: [10, 10, "wall"] }));
+  check("resolved value still validated", one({ size: [10, 10, "wall - 5"] }, { wall: 3 }).some((i) => i.path === "parts[0].features[0].size" && i.code === "bad_param"));
+  const cyc = iss({ params: { a: "b + 1", b: "c", c: "a * 2" }, parts: [{ id: "p", features: [{ id: "base", type: "box", size: [1, 1, "a"] }] }] });
+  check("cycle reported once, dependents flagged", cyc.filter((i) => i.message.includes("loop")).length === 1 && cyc.some((i) => i.path === "parts[0].features[0].size[2]" && i.message.includes("has an error")), cyc);
+  check("self reference is a loop", iss({ params: { a: "a + 1" }, parts: [{ id: "p", features: [{ id: "base", type: "box", size: [1, 1, 1] }] }] }).some((i) => i.message.includes("loop (a → a)")));
+  const cnt = iss({ params: { n: 5 }, parts: [{ id: "p", features: [{ id: "base", type: "box", size: [1, 1, 1] }, { id: "c", type: "box", size: [1, 1, 1], pattern: { linear: { count: "n / 2", step: [2, 0, 0] } } }] }] });
+  check("counts must be whole", cnt.length === 1 && cnt[0].path === "parts[0].features[1].pattern.linear.count" && cnt[0].message.includes("whole number"), cnt);
+  check("round() makes a count whole", iss({ params: { n: 5 }, parts: [{ id: "p", features: [{ id: "base", type: "box", size: [1, 1, 1], pattern: { grid: { count: ["round(n / 2)", 2], step: [2, 2] } } }] }] }).length === 0);
+  check("bad param names", iss({ params: { "bolt-d": 3, pi: 2, Wall: 1 }, parts: [{ id: "p", features: [{ id: "base", type: "box", size: [1, 1, 1] }] }] }).filter((i) => i.code === "bad_param").length === 3);
+  check("bad param values", iss({ params: { a: true, b: "1 +" }, parts: [{ id: "p", features: [{ id: "base", type: "box", size: [1, 1, 1] }] }] }).map((i) => i.code).join() === "bad_param,bad_expr");
+  check("params must be an object", iss({ params: [1], parts: [{ id: "p", features: [{ id: "base", type: "box", size: [1, 1, 1] }] }] })[0]?.path === "params");
+
+  // applyOps params op
+  const r1 = applyOps(pdoc, [{ op: "params", set: { wall: 4 } }]);
+  check("params op changes dependents", r1.ok && JSON.stringify([...r1.changed].sort()) === '["base","pegs","rim"]', r1);
+  check("params op keeps expressions", r1.ok && (r1.doc.parts[0].features[0] as any).size[2] === "wall" && r1.doc.params!.wall === 4);
+  const d1 = r1.ok ? diff(pdoc, r1.doc) : null;
+  check("diff lists params", JSON.stringify(d1?.params) === '["wall"]' && !d1?.changed.includes("plain"), d1);
+  const pd = r1.ok ? propertyDiff(pdoc, r1.doc) : null;
+  const pitem = pd?.changes.find((c) => c.kind === "params");
+  check("propertyDiff params item", pitem?.id === "params" && JSON.stringify(pitem.props) === '[{"path":"wall","from":3,"to":4}]', pd);
+  const baseCh = pd?.changes.find((c) => c.id === "base");
+  check("propertyDiff resolved change carries expr", JSON.stringify(baseCh?.props) === '[{"path":"size[2]","from":3,"to":4,"expr":"wall"}]', baseCh);
+  const r2 = applyOps(pdoc, [{ op: "params", set: { n: null } }]);
+  check("deleting a used param is rejected with its users", !r2.ok && r2.issues[0].message.includes('can\'t delete param "n"') && r2.issues[0].message.includes('cylinder "pegs" (pattern.linear.count)') && r2.issues[0].message.includes('param "pitch"'), r2);
+  const r3 = applyOps(pdoc, [{ op: "update", id: "pegs", set: { pattern: { linear: { count: 4, step: [20, 0, 0] } } } }, { op: "params", set: { n: null, pitch: null } }]);
+  check("deleting after removing its users works", r3.ok && !("n" in r3.doc.params!), r3);
+  check("deleting an unknown param", !applyOps(pdoc, [{ op: "params", set: { nope: null } }]).ok);
+  const r4 = applyOps(pdoc, [{ op: "params", set: { lip: "wal * 2" } }]);
+  check("bad params op names the op", !r4.ok && r4.issues.some((i) => i.message.startsWith("op 0 (params):") && i.message.includes("did you mean")), r4);
+  const r5 = applyOps(pdoc, [{ op: "update", id: "plain", set: { size: ["wall", 5, 5] } }]);
+  check("update with an expression", r5.ok && r5.changed.join() === "plain", r5);
+  const r6 = applyOps(pdoc, [{ op: "params", set: { spare: 1 } }]);
+  check("adding an unused param: no feature changes, params listed", r6.ok && r6.changed.length === 0 && diff(pdoc, r6.doc).params.join() === "spare", r6);
+  check("paramUsers", paramUsers(pdoc, "wall").join("; ") === 'param "lip"; box "base" (size[2]); cylinder "pegs" (diameter)');
+  check("canonical puts params first and sorts them", canonical(pdoc).startsWith('{"units":"mm","params":{"lip":"wall * 2","n":4,"pitch":"60 / (n - 1)","wall":3},"parts"'), canonical(pdoc).slice(0, 120));
+  check("canonical round trip still resolves", validate(JSON.parse(canonical(pdoc))).length === 0);
+}
 
 // ---------------------------------------------------------------- perf
 section("perf");

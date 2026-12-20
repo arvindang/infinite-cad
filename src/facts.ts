@@ -4,6 +4,7 @@
 import type { BodyMesh, BuildResult } from "./geometry.ts";
 import { apply, localFaceFrame, zBase } from "./geometry.ts";
 import type { FactChange, FactsSnapshot } from "./collab.ts";
+import { resolvedDoc, valueAt } from "./params.ts";
 import { type CadDoc, type Feature, type Vec3, arcOf, defaultOp, formatRef, instanceCount, parseRef, planarRoles, profileEdgeIndex, rolesOf, signedArea } from "./schema.ts";
 
 const r3 = (x: number) => Math.round(x * 1000) / 1000;
@@ -172,7 +173,9 @@ export function resolve(doc: CadDoc, res: BuildResult, facts: FactIndex, refStr:
   const multi = fb.instances.length > 1;
   if (r.instance && r.instance > fb.instances.length) return { ref: refStr, kind: "unknown", message: `"${r.id}" has ${fb.instances.length} instance(s)` };
   const { dependsOn, dependents } = dependencies(doc, f.id);
-  const source = f;
+  // The feature as written (expressions kept), and what each expression field resolved to.
+  const source = doc.parts.flatMap((p) => p.features).find((x) => x.id === f.id) ?? f;
+  const params = drivenParams(res.params?.drivenBy[f.id], f);
 
   if (!r.role) {
     // Feature (or one pattern instance).
@@ -189,7 +192,7 @@ export function resolve(doc: CadDoc, res: BuildResult, facts: FactIndex, refStr:
       error: fb.error, instances: fb.instances.length,
       faces: designed.map((d) => ({ ref: d, present: facts.byRef.has(d), area: r3(facts.byRef.get(d)?.area ?? 0) })),
       bbox: present.length ? { min: rv(min), max: rv(max) } : null,
-      dependsOn, dependents, touches: [...touches], source,
+      dependsOn, dependents, touches: [...touches], source, ...params,
     };
   }
 
@@ -227,7 +230,7 @@ export function resolve(doc: CadDoc, res: BuildResult, facts: FactIndex, refStr:
     }
   }
   if (!s) {
-    return { ref: refStr, kind: "face", exists: false, status: fb.error ? "error" : "consumed", part: fb.partId, feature: f.id, role: r.role, surface, design, dependsOn, dependents, source };
+    return { ref: refStr, kind: "face", exists: false, status: fb.error ? "error" : "consumed", part: fb.partId, feature: f.id, role: r.role, surface, design, dependsOn, dependents, source, ...params };
   }
   const nl = Math.hypot(...s.normalSum);
   const flatness = nl / (s.area || 1); // 1 = perfectly planar, ~0 = closed/round
@@ -238,10 +241,16 @@ export function resolve(doc: CadDoc, res: BuildResult, facts: FactIndex, refStr:
     bbox: { min: rv(s.min), max: rv(s.max) }, size: rv(s.max.map((v, i) => v - s.min[i])),
     patches: s.patches, triangles: s.triangles,
     adjacent: [...s.adjacent.entries()].sort((a, b) => b[1] - a[1]).map(([ref, len]) => ({ ref, edgeLength: r3(len) })),
-    design, dependsOn, dependents, source,
+    design, dependsOn, dependents, source, ...params,
   };
   if (surface === "plane" && flatness > 0.999) out.planeOffset = r3(dot3(s.normalSum.map((c) => c / nl) as Vec3, s.centroid));
   return out as Resolved;
+}
+
+/** `params: {"size[2]": {expr: "wall", value: 3}}` for a feature's expression fields, or nothing. */
+export function drivenParams(driven: Record<string, string> | undefined, concrete: Feature | undefined): { params?: Record<string, { expr: string; value: unknown }> } {
+  if (!driven || !Object.keys(driven).length) return {};
+  return { params: Object.fromEntries(Object.entries(driven).map(([path, expr]) => [path, { expr, value: valueAt(concrete, path) }])) };
 }
 
 const dot3 = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -279,7 +288,7 @@ export function sourceSnapshot(doc: CadDoc, ref: string): FactsSnapshot | null {
   const r = parseRef(ref);
   if (!r) return null;
   if (doc.parts.some((p) => p.id === r.id)) return { kind: "part", source: "none" };
-  for (const p of doc.parts) {
+  for (const p of resolvedDoc(doc).parts) {
     const i = p.features.findIndex((f) => f.id === r.id);
     if (i < 0) continue;
     const f = p.features[i];

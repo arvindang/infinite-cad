@@ -2,7 +2,7 @@
 // Runs in the Durable Object, the Worker and the browser: no DOM, no node, no WASM.
 
 import type { ItemDiff, PropertyChange, VersionDiff } from "./collab.ts";
-import { type CadDoc, type Feature, type Issue, type Part, ID_RE, instanceCount, parseRef, rolesOf, validate } from "./schema.ts";
+import { type CadDoc, type Feature, type Issue, type Part, ID_RE, PART_FIELDS, instanceCount, parseRef, rolesOf, validate } from "./schema.ts";
 
 // ---------- canonical JSON ----------
 
@@ -60,14 +60,15 @@ export function allIds(doc: CadDoc): string[] {
 export interface TreeDiff { added: string[]; changed: string[]; removed: string[] }
 
 /**
- * By id. A feature is "changed" when its canonical JSON or its part differs; a part when its name
- * does (feature membership shows up as added/removed features). Reordering alone isn't reported.
+ * By id. A feature is "changed" when its canonical JSON or its part differs; a part when any of its
+ * own fields (name, color, print, …) does (feature membership shows up as added/removed features). Reordering alone isn't reported.
  */
 export function diff(prev: CadDoc, next: CadDoc): TreeDiff {
   const key = (d: CadDoc) => {
     const m = new Map<string, string>();
     for (const p of d.parts ?? []) {
-      m.set(p.id, canonical({ part: true, name: p.name }));
+      const { features: _f, ...head } = p;
+      m.set(p.id, canonical({ part: true, ...head }));
       for (const f of p.features ?? []) m.set(f.id, canonical({ part: p.id, f }));
     }
     return m;
@@ -241,9 +242,17 @@ export function applyOps(doc: CadDoc, ops: EditOp[]): ApplyResult {
   ops.forEach((op, i) => {
     switch (op?.op) {
       case "update": {
-        const loc = findFeature(next, op.id);
-        if (!loc) return fail(i, `no feature "${op.id}"${hint(op.id)}`);
         if (!op.set || typeof op.set !== "object" || Array.isArray(op.set)) return fail(i, "set must be an object of fields to change");
+        const pi = next.parts.findIndex((p) => p.id === op.id);
+        if (pi >= 0) {
+          const bad = Object.keys(op.set).filter((k) => !(PART_FIELDS as readonly string[]).includes(k));
+          if (bad.length) return fail(i, `a part's update can set ${PART_FIELDS.join(", ")}; not ${bad.join(", ")} (rename for the id; add, replace or remove for its features)`);
+          next.parts[pi] = mergePatch(next.parts[pi], op.set) as Part;
+          touched.set(op.id, i);
+          return;
+        }
+        const loc = findFeature(next, op.id);
+        if (!loc) return fail(i, `no feature or part "${op.id}"${hint(op.id)}`);
         if ("id" in op.set || "type" in op.set) return fail(i, `set can't change id or type; use rename for the id, replace for the type`);
         loc.part.features[loc.index] = mergePatch(loc.feature, op.set) as Feature;
         touched.set(op.id, i);

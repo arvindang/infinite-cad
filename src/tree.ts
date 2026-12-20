@@ -2,7 +2,7 @@
 // Runs in the Durable Object, the Worker and the browser: no DOM, no node, no WASM.
 
 import type { ItemDiff, PropertyChange, VersionDiff } from "./collab.ts";
-import { type CadDoc, type Feature, type Issue, type Part, ID_RE, PART_FIELDS, instanceCount, parseRef, rolesOf, validate } from "./schema.ts";
+import { type CadDoc, type Feature, type Issue, type Joint, type Part, ID_RE, PART_FIELDS, instanceCount, parseRef, rolesOf, validate } from "./schema.ts";
 import { paramUsers, paramsOf, resolvedDoc, valueAt } from "./params.ts";
 
 // ---------- canonical JSON ----------
@@ -11,6 +11,7 @@ const KEY_ORDER = [
   "units", "params", "parts", "id", "name", "type", "op", "at", "position", "rotation",
   "size", "diameter", "diameterTop", "height", "depth", "points", "arcs", "edges", "angle", "center",
   "pattern", "linear", "grid", "circular", "count", "step", "note", "features",
+  "joints", "part", "axis", "range", "follows", "ratio",
 ];
 const rank = (k: string) => { const i = KEY_ORDER.indexOf(k); return i < 0 ? KEY_ORDER.length : i; };
 
@@ -50,11 +51,15 @@ export function findFeature(doc: CadDoc, id: string): FeatureLocation | undefine
   return undefined;
 }
 
-/** Part ids then feature ids, in document order. */
+/** Part ids, feature ids, then joint ids, in document order. */
 export function allIds(doc: CadDoc): string[] {
   const parts = doc.parts ?? [];
-  return [...parts.map((p) => p.id), ...parts.flatMap((p) => (p.features ?? []).map((f) => f.id))];
+  return [...parts.map((p) => p.id), ...parts.flatMap((p) => (p.features ?? []).map((f) => f.id)), ...jointsOf(doc).map((j) => j?.id)];
 }
+
+/** The tree's joints (none when absent or malformed). */
+export const jointsOf = (doc: CadDoc): Joint[] => (Array.isArray(doc?.joints) ? doc.joints : []);
+export const findJoint = (doc: CadDoc, id: string): Joint | undefined => jointsOf(doc).find((j) => j?.id === id);
 
 // ---------- diff ----------
 
@@ -92,6 +97,7 @@ export function diff(prev: CadDoc, next: CadDoc): TreeDiff {
         m.set(f.id, canonical(r ? { part: p.id, f, r } : { part: p.id, f }));
       }
     }
+    for (const j of jointsOf(d)) m.set(j?.id, canonical({ joint: true, ...j }));
     return m;
   };
   const a = key(prev), b = key(next);
@@ -124,6 +130,7 @@ export function refProblem(doc: CadDoc, ref: string): string | null {
   if (!r) return `"${ref}" is not a ref (expected part, feature, feature:n, feature.role or feature:n.role)`;
   const part = (doc.parts ?? []).find((p) => p.id === r.id);
   if (part) return r.role || r.instance ? `"${r.id}" is a part; parts have no faces or instances (faces belong to features: <feature>.<role>)` : null;
+  if (findJoint(doc, r.id)) return r.role || r.instance ? `"${r.id}" is a joint; joints have no faces or instances` : null;
   const loc = findFeature(resolvedDoc(doc), r.id); // counts and roles can depend on params
   if (!loc) return `no part or feature "${r.id}"`;
   const f = loc.feature;
@@ -157,7 +164,7 @@ function propChanges(a: unknown, b: unknown, path: string, out: PropertyChange[]
   if (canonical(a) !== canonical(b)) out.push({ path, from: a, to: b });
 }
 
-interface Item { id: string; kind: "part" | "feature"; part: string; value: unknown; index: number }
+interface Item { id: string; kind: "part" | "feature" | "joint"; part: string; value: unknown; index: number }
 
 function items(doc: CadDoc): Map<string, Item> {
   const m = new Map<string, Item>();
@@ -166,6 +173,7 @@ function items(doc: CadDoc): Map<string, Item> {
     m.set(p.id, { id: p.id, kind: "part", part: p.id, value: head, index: m.size });
     (p.features ?? []).forEach((f, i) => m.set(f.id, { id: f.id, kind: "feature", part: p.id, value: f, index: i }));
   }
+  jointsOf(doc).forEach((j, i) => m.set(j.id, { id: j.id, kind: "joint", part: j.part, value: j, index: i }));
   return m;
 }
 
@@ -241,6 +249,7 @@ export type EditOp =
   | { op: "replace"; id: string; feature: Feature }
   | { op: "add"; feature: Feature; part?: string; after?: string }
   | { op: "add_part"; part: Part }
+  | { op: "add_joint"; joint: Joint }
   | { op: "remove"; id: string }
   | { op: "rename"; id: string; to: string }
   | { op: "params"; set: Record<string, number | string | null> };
@@ -271,7 +280,7 @@ function mergePatch(target: unknown, patch: unknown): unknown {
 }
 
 function opLabel(op: EditOp, i: number): string {
-  const id = "id" in op ? op.id : op.op === "add" ? op.feature?.id : op.op === "add_part" ? op.part?.id : undefined;
+  const id = "id" in op ? op.id : op.op === "add" ? op.feature?.id : op.op === "add_part" ? op.part?.id : op.op === "add_joint" ? op.joint?.id : undefined;
   return `op ${i} (${op?.op ?? "?"}${id ? ` "${id}"` : ""})`;
 }
 
@@ -306,8 +315,15 @@ export function applyOps(doc: CadDoc, ops: EditOp[]): ApplyResult {
           touched.set(op.id, i);
           return;
         }
+        const ji = jointsOf(next).findIndex((j) => j?.id === op.id);
+        if (ji >= 0) {
+          if ("id" in op.set) return fail(i, "set can't change a joint's id; use rename");
+          next.joints![ji] = mergePatch(next.joints![ji], op.set) as Joint;
+          touched.set(op.id, i);
+          return;
+        }
         const loc = findFeature(next, op.id);
-        if (!loc) return fail(i, `no feature or part "${op.id}"${hint(op.id)}`);
+        if (!loc) return fail(i, `no feature, part or joint "${op.id}"${hint(op.id)}`);
         if ("id" in op.set || "type" in op.set) return fail(i, `set can't change id or type; use rename for the id, replace for the type`);
         loc.part.features[loc.index] = mergePatch(loc.feature, op.set) as Feature;
         touched.set(op.id, i);
@@ -354,7 +370,22 @@ export function applyOps(doc: CadDoc, ops: EditOp[]): ApplyResult {
         for (const f of p.features ?? []) touched.set(f?.id, i);
         return;
       }
+      case "add_joint": {
+        const j = op.joint;
+        if (!j || typeof j !== "object" || Array.isArray(j)) return fail(i, "joint is required: {id, type, part, axis, range, follows?, ratio?}");
+        if (typeof j.id === "string" && exists(j.id)) return fail(i, `id "${j.id}" is already used`);
+        next.joints = [...jointsOf(next), j];
+        touched.set(j.id, i);
+        return;
+      }
       case "remove": {
+        const ji = jointsOf(next).findIndex((j) => j?.id === op.id);
+        if (ji >= 0) {
+          next.joints!.splice(ji, 1);
+          if (!next.joints!.length) delete next.joints;
+          removedBy.set(op.id, i);
+          return;
+        }
         const pi = next.parts.findIndex((p) => p.id === op.id);
         if (pi >= 0) {
           for (const f of next.parts[pi].features ?? []) removedBy.set(f.id, i);
@@ -363,7 +394,7 @@ export function applyOps(doc: CadDoc, ops: EditOp[]): ApplyResult {
           return;
         }
         const loc = findFeature(next, op.id);
-        if (!loc) return fail(i, `no feature or part "${op.id}"${hint(op.id)}`);
+        if (!loc) return fail(i, `no feature, part or joint "${op.id}"${hint(op.id)}`);
         loc.part.features.splice(loc.index, 1);
         removedBy.set(op.id, i);
         return;
@@ -373,9 +404,18 @@ export function applyOps(doc: CadDoc, ops: EditOp[]): ApplyResult {
         if (op.to === op.id) return fail(i, "to is the same as id");
         if (exists(op.to)) return fail(i, `id "${op.to}" is already used`);
         const part = next.parts.find((p) => p.id === op.id);
-        const loc = part ? undefined : findFeature(next, op.id);
-        if (!part && !loc) return fail(i, `no feature or part "${op.id}"${hint(op.id)}`);
+        const joint = part ? undefined : findJoint(next, op.id);
+        const loc = part || joint ? undefined : findFeature(next, op.id);
+        if (!part && !joint && !loc) return fail(i, `no feature, part or joint "${op.id}"${hint(op.id)}`);
+        // Joints point at parts (part), features (axis) and other joints (follows): keep them pointing.
+        for (const j of jointsOf(next)) {
+          if (part && j.part === op.id) { j.part = op.to; touched.set(j.id, i); }
+          if (joint && j.follows === op.id) { j.follows = op.to; touched.set(j.id, i); }
+          const r = loc && typeof j.axis === "string" ? parseRef(j.axis) : null;
+          if (r?.id === op.id) { j.axis = `${op.to}${r.instance ? `:${r.instance}` : ""}${r.role ? `.${r.role}` : ""}`; touched.set(j.id, i); }
+        }
         if (part) part.id = op.to;
+        else if (joint) joint.id = op.to;
         else {
           loc!.feature.id = op.to;
           // Rewrite every `at` that points at it, keeping instance and role.
@@ -414,7 +454,7 @@ export function applyOps(doc: CadDoc, ops: EditOp[]): ApplyResult {
         return;
       }
       default:
-        return fail(i, `unknown op ${JSON.stringify((op as { op?: unknown })?.op)} (expected update, replace, add, add_part, remove, rename, params)`);
+        return fail(i, `unknown op ${JSON.stringify((op as { op?: unknown })?.op)} (expected update, replace, add, add_part, add_joint, remove, rename, params)`);
     }
   });
   for (const [name, i] of deletedParams) {
@@ -429,6 +469,10 @@ export function applyOps(doc: CadDoc, ops: EditOp[]): ApplyResult {
     const atId = iss.path.endsWith(".at") && id ? parseRef(String(findFeature(next, id)?.feature.at ?? ""))?.id : undefined;
     if (paramsOp >= 0 && (iss.path.startsWith("params") || (iss.code === "bad_expr" && !(id != null && touched.has(id))))) {
       issues.push({ ...iss, message: `${opLabel(ops[paramsOp], paramsOp)}: ${iss.message}` });
+    } else if (jointLost(next, iss.path, removedBy, exists) != null) {
+      const { joint, gone } = jointLost(next, iss.path, removedBy, exists)!;
+      const i = removedBy.get(gone)!;
+      issues.push({ ...iss, message: `${opLabel(ops[i], i)}: joint "${joint}" uses "${gone}"; remove or change the joint in the same edit. ${iss.message}` });
     } else if (atId != null && removedBy.has(atId) && !exists(atId)) {
       const i = removedBy.get(atId)!;
       issues.push({ ...iss, message: `${opLabel(ops[i], i)}: "${id}" is placed on ${findFeature(next, id!)?.feature.at} (at); remove or re-place it in the same edit. ${iss.message}` });
@@ -444,8 +488,20 @@ export function applyOps(doc: CadDoc, ops: EditOp[]): ApplyResult {
   return { ok: true, doc: next, changed: [...d.added, ...d.changed], renames, removed: d.removed.filter((id) => !renamedFrom.has(id)) };
 }
 
-/** The part or feature id an issue path like "parts[1].features[3].at" points into. */
+/** For an issue in a joint that an op left pointing at a removed id: the joint and that id. */
+function jointLost(doc: CadDoc, path: string, removedBy: Map<string, number>, exists: (id: string) => boolean): { joint: string; gone: string } | null {
+  const m = /^joints\[(\d+)\]\.(part|axis|follows)/.exec(path);
+  const j = m ? jointsOf(doc)[Number(m[1])] : undefined;
+  if (!j || j.id == null || removedBy.has(j.id)) return null;
+  const raw = (j as unknown as Record<string, unknown>)[m![2]];
+  const gone = typeof raw === "string" ? (m![2] === "axis" ? parseRef(raw)?.id : raw) : undefined;
+  return gone && removedBy.has(gone) && !exists(gone) ? { joint: j.id, gone } : null;
+}
+
+/** The part, feature or joint id an issue path like "parts[1].features[3].at" or "joints[0].axis" points into. */
 function idAtPath(doc: CadDoc, path: string): string | undefined {
+  const jm = /^joints\[(\d+)\]/.exec(path);
+  if (jm) return jointsOf(doc)[Number(jm[1])]?.id;
   const m = /^parts\[(\d+)\](?:\.features\[(\d+)\])?/.exec(path);
   if (!m) return undefined;
   const p = doc.parts?.[Number(m[1])];

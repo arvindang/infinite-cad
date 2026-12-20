@@ -83,8 +83,8 @@ export interface ItemDiff {
   id: string;
   /** Id in the `from` tree when renamed. */
   was?: string;
-  /** "params": the tree's params, one pseudo item (id "params", part "") whose props are per param. */
-  kind: "part" | "feature" | "params";
+  /** "params": the tree's params, one pseudo item (id "params", part "") whose props are per param. "joint": part is the part it moves. */
+  kind: "part" | "feature" | "params" | "joint";
   /** Owning part in `to` (removed: in `from`); for parts, itself. */
   part: string;
   /** "renamed" may also carry props. */

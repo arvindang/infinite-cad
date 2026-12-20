@@ -116,7 +116,7 @@ export function initCompare(host: ViewerHost, deps: CompareDeps) {
     const feat = new Map<string, Status>(), part = new Map<string, Status>();
     const put = (c: ItemDiff, id: string, s: Status) => (c.kind === "part" ? part : feat).set(id, s);
     for (const c of d.changes) {
-      if (c.kind === "params") continue; // the features they drive are listed with the new values
+      if (c.kind === "params" || c.kind === "joint") continue; // params: the features they drive are listed; joints have no geometry
       if (c.change === "added") side === 1 && put(c, c.id, "added");
       else if (c.change === "removed") side === 0 && put(c, c.id, "removed");
       else if (c.props.length) put(c, side === 0 ? (c.was ?? c.id) : c.id, "changed");

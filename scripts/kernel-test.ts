@@ -7,6 +7,8 @@ import { clashWarning, clashes, interference, minGap, partSolids } from "../src/
 import { emptyDoc, schemaDoc, validate, parseRef, type CadDoc } from "../src/schema.ts";
 import { allIds, applyOps, canonical, diff, didYouMean, findFeature, propertyDiff, type EditOp } from "../src/tree.ts";
 import { evalExpr, paramUsers, resolveParams } from "../src/params.ts";
+import { jointAxes, jointFacts, jointPose, motionWarnings, sweepJoints } from "../src/joints.ts";
+import { refProblem } from "../src/tree.ts";
 
 let passed = 0, failed = 0;
 function check(name: string, cond: unknown, detail?: unknown) {
@@ -153,7 +155,7 @@ rf = applyOps(fixture, [
 ]);
 check("failed edit returns every op issue", !rf.ok && rf.issues.length === 3, !rf.ok && rf.issues);
 if (!rf.ok) {
-  check("op 1 message with did-you-mean", rf.issues[0].message === 'op 1 (update "mount-hole"): no feature or part "mount-hole" (did you mean "mount-holes"?)', rf.issues[0].message);
+  check("op 1 message with did-you-mean", rf.issues[0].message === 'op 1 (update "mount-hole"): no feature, part or joint "mount-hole" (did you mean "mount-holes"?)', rf.issues[0].message);
   check("op 2 can't change id", rf.issues[1].message.startsWith('op 2 (update "boss"): set can\'t change id or type'));
   check("op 3 unknown op", rf.issues[2].message.startsWith("op 3 (frobnicate): unknown op"));
 }
@@ -430,6 +432,128 @@ section("interference");
   console.log(`  3 parts: interference ${ms.toFixed(1)} ms`);
 }
 
+// ---------------------------------------------------------------- joints
+section("joints");
+{
+  // A box with a wall behind it, a lid hinged on a pin along X at the back, a drawer in a cabinet, two gears.
+  const hinge: CadDoc = { units: "mm", parts: [
+    { id: "base", features: [
+      { id: "base-body", type: "box", size: [60, 40, 20] },
+      { id: "wall", type: "box", size: [60, 4, 60], position: [0, 22, 0] },
+      { id: "hinge-pin", type: "cylinder", diameter: 2, height: 4, rotation: [0, -90, 0], position: [36, 18, 24] },
+    ] },
+    { id: "lid", features: [{ id: "lid-body", type: "box", size: [60, 40, 3], position: [0, -2, 20] }] },
+  ], joints: [{ id: "lid-hinge", type: "revolute", part: "lid", axis: "hinge-pin.side", range: [0, 150] }] };
+  check("hinge validates", validate(hinge).length === 0, validate(hinge));
+  const hb = build(w, hinge);
+  check("hinge builds", hb.ok, hb.errors);
+  const ax = jointAxes(hb)["lid-hinge"]!;
+  check("hinge axis along -X", !!ax && Math.abs(ax.direction[0] + 1) < 1e-9, ax);
+  check("hinge axis through the pin", !!ax && Math.abs(ax.origin[1] - 18) < 1e-9 && Math.abs(ax.origin[2] - 24) < 1e-9, ax);
+  // at +90° the lid stands up: its front edge (y = -22) goes to z = 24 + 40
+  const P90 = jointPose(hb, { "lid-hinge": 90 })["lid"] as number[];
+  const front = [P90[0] * 0 + P90[4] * -22 + P90[8] * 20 + P90[12], P90[1] * 0 + P90[5] * -22 + P90[9] * 20 + P90[13], P90[2] * 0 + P90[6] * -22 + P90[10] * 20 + P90[14]];
+  check("positive turn lifts the lid", Math.abs(front[2] - 64) < 1e-6 && Math.abs(front[1] - 14) < 1e-6, front);
+  const t0 = performance.now();
+  const hm = sweepJoints(w, hb);
+  const hms = performance.now() - t0;
+  const m = hm[0];
+  check("hinge collides past 90°", !!m && m.collides_at != null && m.collides_at > 90 && m.collides_at < 150, m);
+  check("lid hits base", m?.with?.[0] === "lid" && m?.with?.[1] === "base", m?.with);
+  check("collision refs: lid faces first, then the wall", m?.refs?.[0]?.startsWith("lid-body") && m.refs.some((r) => r.startsWith("wall")), m?.refs);
+  const warn = motionWarnings(hm)[0] ?? "";
+  check("motion warning wording", /^joint "lid-hinge": lid hits base at [\d.]+° \([\d.]+ mm³, lid-body\./.test(warn), warn);
+  const facts = jointFacts(hinge, hb, hm, "lid-hinge")!;
+  check("joint facts: kind, axis, motion", facts.kind === "joint" && (facts.axis as any).direction[0] === -1 && (facts.motion as any).collides_at === m.collides_at, facts);
+  const clear = build(w, { ...hinge, joints: [{ ...hinge.joints![0], range: [0, 90] }] });
+  const cm = sweepJoints(w, clear);
+  check("hinge clear to 90°", cm[0]?.free === true && cm[0].collides_at == null, cm);
+  console.log(`  hinge: sweep ${hms.toFixed(0)} ms (${hb.bodies.reduce((n, b) => n + b.triRef.length, 0)} tris)`);
+
+  // A part that clashes at rest with the base is ignored for that pair; a new pair still counts.
+  const restClash = build(w, { ...hinge, parts: [hinge.parts[0], { id: "lid", features: [{ id: "lid-body", type: "box", size: [60, 40, 3], position: [0, -2, 19] }] }] });
+  const rm = sweepJoints(w, restClash);
+  check("clash at rest isn't a motion collision", rm[0]?.free === true, rm);
+
+  const drawer: CadDoc = { parts: [
+    { id: "cabinet", features: [
+      { id: "cabinet-body", type: "box", size: [50, 50, 30] },
+      { id: "cavity", type: "box", op: "subtract", size: [46, 60, 26], position: [0, 0, 2] },
+    ] },
+    { id: "drawer", features: [{ id: "drawer-body", type: "box", size: [44, 40, 24], position: [0, 0, 3] }] },
+  ], joints: [{ id: "slide", type: "prismatic", part: "drawer", axis: "cabinet-body.front", range: [-5, 60] }] };
+  check("drawer validates", validate(drawer).length === 0, validate(drawer));
+  const db = build(w, drawer);
+  const dax = jointAxes(db)["slide"]!;
+  check("drawer axis is the front normal (-Y)", Math.abs(dax.direction[1] + 1) < 1e-9, dax);
+  check("slide moves along it", Math.abs((jointPose(db, { slide: 20 })["drawer"] as number[])[13] + 20) < 1e-9);
+  const t1 = performance.now();
+  const dm = sweepJoints(w, db);
+  console.log(`  drawer: sweep ${(performance.now() - t1).toFixed(0)} ms`);
+  check("drawer is clear", dm[0]?.free === true, dm);
+  // a back panel 2 mm behind the drawer stops it sliding back past -2 mm
+  const stop = build(w, { ...drawer, parts: [{ ...drawer.parts[0], features: [...drawer.parts[0].features, { id: "stop", type: "box", size: [46, 2, 26], position: [0, 23, 2] }] }, drawer.parts[1]] });
+  const sm = sweepJoints(w, stop);
+  check("drawer back stop at -2 mm", sm[0]?.collides_at != null && sm[0].collides_at <= -2 && sm[0].collides_at > -2.5 && sm[0].with?.[1] === "cabinet", sm);
+
+  const gears: CadDoc = { parts: [
+    { id: "gear-a", features: [{ id: "gear-a-body", type: "cylinder", diameter: 20, height: 5 }] },
+    { id: "gear-b", features: [{ id: "gear-b-body", type: "cylinder", diameter: 10, height: 5, position: [16, 0, 0] }] },
+  ], joints: [
+    { id: "drive", type: "revolute", part: "gear-a", axis: "gear-a-body.side", range: [0, 360] },
+    { id: "driven", type: "revolute", part: "gear-b", axis: "gear-b-body.side", range: [-720, 0], follows: "drive", ratio: -2 },
+  ] };
+  check("gears validate", validate(gears).length === 0, validate(gears));
+  const gb = build(w, gears);
+  const gp = jointPose(gb, { drive: 45 });
+  const B = gp["gear-b"] as number[];
+  check("follower turns ratio × (-90° about its own axis)", Math.abs(B[0]) < 1e-9 && Math.abs(B[1] + 1) < 1e-9, B);
+  check("follower axis point stays put", Math.abs(B[0] * 16 + B[12] - 16) < 1e-9 && Math.abs(B[1] * 16 + B[13]) < 1e-9, B);
+  const gm = sweepJoints(w, gb);
+  check("one sweep per driving joint, followers listed", gm.length === 1 && gm[0].joint === "drive" && gm[0].followers?.[0] === "driven" && gm[0].free === true, gm);
+  check("follower facts name their driver", (jointFacts(gears, gb, gm, "driven") as any).driven_by === "drive");
+  const tight = build(w, { ...gears, joints: [gears.joints![0], { ...gears.joints![1], range: [-90, 0] }] });
+  check("follower driven past its range", sweepJoints(w, tight)[0]?.beyond_range?.joint === "driven" && sweepJoints(w, tight)[0].beyond_range!.at === 45, sweepJoints(w, tight));
+
+  // validation
+  const bad = (joints: unknown[], parts = hinge.parts) => validate({ parts, joints } as CadDoc);
+  const J = hinge.joints![0];
+  check("joint id shares the namespace", bad([{ ...J, id: "lid" }]).some((i) => i.code === "duplicate_id" && i.path === "joints[0].id"));
+  check("unknown part", bad([{ ...J, part: "nope" }]).some((i) => i.path === "joints[0].part" && i.code === "unknown_ref"));
+  check("axis needs an axis", bad([{ ...J, axis: "base-body" }]).some((i) => i.path === "joints[0].axis"));
+  check("axis feature unknown", bad([{ ...J, axis: "nope.side" }]).some((i) => i.path === "joints[0].axis" && i.code === "unknown_ref"));
+  check("sphere has no axis", bad([{ ...J, axis: "ball.surface" }], [...hinge.parts, { id: "b", features: [{ id: "ball", type: "sphere", diameter: 4 }] }]).some((i) => i.path === "joints[0].axis" && i.code === "bad_ref"));
+  check("min < max", bad([{ ...J, range: [10, 10] }]).some((i) => i.path === "joints[0].range"));
+  check("revolute range limit", bad([{ ...J, range: [0, 4000] }]).some((i) => i.path === "joints[0].range"));
+  check("bad type", bad([{ ...J, type: "ball" }]).some((i) => i.path === "joints[0].type"));
+  check("follows a later joint", bad([{ ...J, follows: "j2" }, { ...J, id: "j2", part: "base" }]).some((i) => i.path === "joints[0].follows" && i.code === "forward_ref"));
+  check("ratio non-zero", bad([{ ...J }, { ...J, id: "j2", part: "base", follows: "lid-hinge", ratio: 0 }]).some((i) => i.path === "joints[1].ratio"));
+  check("ratio needs follows", bad([{ ...J, ratio: 2 }]).some((i) => i.path === "joints[0].ratio"));
+  check("one joint per part", bad([J, { ...J, id: "j2" }]).some((i) => i.path === "joints[1].part" && /at most one joint/.test(i.message)));
+  check("joints must be an array", validate({ parts: hinge.parts, joints: {} } as any).some((i) => i.path === "joints"));
+
+  // tree ops
+  check("allIds has joints", allIds(gears).includes("driven"));
+  check("refProblem: joint ok, joint face not", refProblem(gears, "drive") === null && !!refProblem(gears, "drive.side"));
+  check("did you mean a joint", didYouMean(gears, "drivn").includes("driven"));
+  const rn = applyOps(gears, [{ op: "rename", id: "drive", to: "crank" }]);
+  check("rename joint keeps follows", rn.ok && rn.doc.joints![1].follows === "crank" && rn.renames.drive === "crank", rn);
+  const rf = applyOps(gears, [{ op: "rename", id: "gear-b-body", to: "pinion" }, { op: "rename", id: "gear-a", to: "wheel" }]);
+  check("rename feature/part rewrites axis and part", rf.ok && rf.doc.joints![1].axis === "pinion.side" && rf.doc.joints![0].part === "wheel", rf);
+  const up = applyOps(hinge, [{ op: "update", id: "lid-hinge", set: { range: [0, 90] } }]);
+  check("update a joint", up.ok && up.doc.joints![0].range[1] === 90 && up.changed.includes("lid-hinge"), up);
+  const rm2 = applyOps(hinge, [{ op: "remove", id: "hinge-pin" }]);
+  check("removing the axis feature names the joint", !rm2.ok && rm2.issues.some((i) => /op 0 \(remove "hinge-pin"\): joint "lid-hinge" uses "hinge-pin"/.test(i.message)), rm2);
+  const rj = applyOps(hinge, [{ op: "remove", id: "lid-hinge" }]);
+  check("remove a joint", rj.ok && rj.doc.joints === undefined && rj.removed.includes("lid-hinge"), rj);
+  const aj = applyOps(rj.ok ? rj.doc : hinge, [{ op: "add_joint", joint: J }]);
+  check("add_joint", aj.ok && aj.doc.joints?.length === 1 && aj.changed.includes("lid-hinge"), aj);
+  check("add_joint id collision", !applyOps(hinge, [{ op: "add_joint", joint: { ...J, id: "lid" } }]).ok);
+  const pd = propertyDiff(hinge, up.ok ? up.doc : hinge);
+  check("propertyDiff: joint kind", pd.changes.some((c) => c.kind === "joint" && c.id === "lid-hinge" && c.props[0]?.path === "range"), pd);
+  check("canonical: joints after parts, keys in order", canonical(hinge).indexOf('"joints"') > canonical(hinge).indexOf('"parts"') && canonical(hinge).includes('{"id":"lid-hinge","type":"revolute","part":"lid","axis":"hinge-pin.side","range":[0,150]}'), canonical(hinge));
+}
+
 // ---------------------------------------------------------------- perf
 section("perf");
 for (const [nx, ny] of [[4, 4], [10, 10], [15, 15]]) {
@@ -441,7 +565,12 @@ for (const [nx, ny] of [[4, 4], [10, 10], [15, 15]]) {
   // the same plate again, 2 mm up: a worst-case clash (every hole wall cuts the other plate)
   const twin = build(w, { parts: [doc.parts[0], { id: "twin", features: doc.parts[0].features.map((f) => ({ ...f, id: `${f.id}-2`, ...(f.at ? { at: "base-2.top" } : { position: [0, 0, 2] }) })) as any }] });
   const t3 = performance.now(); interference(w, twin.bodies); const t4 = performance.now();
-  console.log(`  ${nx * ny} holes: ${b.bodies[0]?.triRef.length} tris, build ${(t1 - t).toFixed(0)} ms, facts ${(t2 - t1).toFixed(0)} ms, interference of two ${(t4 - t3).toFixed(0)} ms`);
+  // the twin 10 mm up on a slide down onto the plate: a motion sweep whose every sample after contact cuts every hole
+  const slid = build(w, { parts: [doc.parts[0], { id: "twin", features: doc.parts[0].features.map((f) => ({ ...f, id: `${f.id}-2`, ...(f.at ? { at: "base-2.top" } : { position: [0, 0, 10] }) })) as any }],
+    joints: [{ id: "drop", type: "prismatic", part: "twin", axis: "base-2.bottom", range: [0, 20] }] });
+  const t5 = performance.now(); const sw = sweepJoints(w, slid); const t6 = performance.now();
+  check(`${nx * ny} holes: slide hits at 6 mm`, Math.abs((sw[0]?.collides_at ?? 0) - 6) < 0.5, sw[0]);
+  console.log(`  ${nx * ny} holes: ${b.bodies[0]?.triRef.length} tris, build ${(t1 - t).toFixed(0)} ms, facts ${(t2 - t1).toFixed(0)} ms, interference of two ${(t4 - t3).toFixed(0)} ms, motion sweep ${(t6 - t5).toFixed(0)} ms`);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

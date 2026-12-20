@@ -898,7 +898,8 @@ function copyLink() {
 // ---------- deep links ----------
 /** Select the link's refs and frame them. A face that's gone falls back to its feature. */
 function applyHash(): boolean {
-  const keys = decodeURIComponent(location.hash.slice(1)).split(",").map((s) => s.trim()).filter(Boolean);
+  const joints = new Set((doc.joints ?? []).map((j) => j.id)); // joints have no geometry to select
+  const keys = decodeURIComponent(location.hash.slice(1)).split(",").map((s) => s.trim()).filter((k) => k && !joints.has(k));
   if (!keys.length) return false;
   const resolved = keys.map((k) => resolveKey(k) ?? k);
   const fellBack = keys.filter((k, i) => resolved[i] !== k);

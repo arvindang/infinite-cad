@@ -10,12 +10,15 @@ import { paramsOf } from "./params.ts";
 import { type FactIndex, dependencies, drivenParams, indexFacts, resolve as resolveRef, snapshotFacts, sourceSnapshot } from "./facts.ts";
 import { loadManifold } from "./manifold-worker.ts";
 import { type Clash, clashWarning, interference, minGap, partSolids } from "./interference.ts";
+import { type JointMotion, motionWarnings, sweepJoints } from "./joints.ts";
 
 export interface Built {
   res: BuildResult;
   facts: FactIndex;
   /** Parts that overlap: computed on first use (clashesOf), then kept with the build. */
   clashes?: Clash[];
+  /** Each driving joint swept through its range: computed on first use (motionOf), then kept with the build. */
+  motion?: JointMotion[];
 }
 
 /** Versions are immutable, so a build is cached by <model>:<version> with no invalidation. */
@@ -61,15 +64,37 @@ export async function clashesOf(b: Built | null): Promise<Clash[]> {
   return b.clashes;
 }
 
-/** Build issues, kernel errors and one line per clash. */
-export const buildWarnings = (b: Built | null, clashes: Clash[] = []) =>
+/**
+ * Joint sweeps, once per version (like clashesOf): every driving joint through its range, ignoring
+ * pairs that already overlap at rest. Empty without joints or a kernel.
+ */
+export async function motionOf(b: Built | null): Promise<JointMotion[]> {
+  if (!b || !b.res.doc.joints?.length) return [];
+  if (!b.motion) {
+    const rest = await clashesOf(b);
+    try {
+      b.motion = sweepJoints(await loadManifold(), b.res, { rest });
+    } catch (e) {
+      console.error("motion check failed", e);
+      b.motion = [];
+    }
+  }
+  return b.motion;
+}
+
+/** Build issues, kernel errors, one line per clash and one per joint that collides. */
+export const buildWarnings = (b: Built | null, clashes: Clash[] = [], motion: JointMotion[] = []) =>
   b
     ? [
         ...b.res.issues.map((i) => `${i.path}: ${i.message}`),
         ...b.res.errors.map((e) => `${e.featureId}: ${e.message}`),
         ...clashes.map(clashWarning),
+        ...motionWarnings(motion),
       ]
     : [];
+
+/** `motion` for a tool result, or nothing when the model has no joints. */
+export const motionOut = (motion: JointMotion[]) => (motion.length ? { motion } : {});
 
 /** `interference` for a tool result, or nothing when no parts overlap. */
 export const interferenceOut = (clashes: Clash[]) => (clashes.length ? { interference: clashes } : {});

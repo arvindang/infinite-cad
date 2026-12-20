@@ -3,7 +3,7 @@ import { newCommentId, newLockToken, newThreadId } from "./ids.ts";
 import type { Env } from "./index.ts";
 import { track } from "./analytics.ts";
 import { type CadDoc, type Issue, type Vec3, emptyDoc, formatRef, parseRef, validate } from "./schema.ts";
-import { type EditOp, allIds, applyOps, canonical, diff, findFeature, propertyDiff, refProblem } from "./tree.ts";
+import { type EditOp, allIds, applyOps, canonical, diff, findFeature, findJoint, propertyDiff, refProblem } from "./tree.ts";
 import {
   type AuthorKind, type CameraPose, type ClaimStatus, type FactsSnapshot, type ModelNotes, type ModelState, type OrphanedComment,
   type RefTarget, type RestoreResult, type ServerMessage, type Thread, type ThreadStatus, type TrashedModel, type VersionDetail,
@@ -701,7 +701,7 @@ export class CadModel extends DurableObject<Env> {
     this.sql.exec("DELETE FROM aliases WHERE old_id = new_id");
     for (const id of removed) {
       const loc = findFeature(prev, id);
-      const was = canonical(loc ? loc.feature : prev.parts.find((p) => p.id === id) ?? null);
+      const was = canonical(loc ? loc.feature : prev.parts.find((p) => p.id === id) ?? findJoint(prev, id) ?? null);
       // links that followed a rename to this id are gone with it
       this.sql.exec("UPDATE aliases SET new_id = NULL, version = ?, was = ? WHERE new_id = ?", version, was, id);
       this.sql.exec(

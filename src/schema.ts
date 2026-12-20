@@ -2,6 +2,7 @@
 // Environment-neutral: no DOM, no node APIs, no WASM.
 
 import { type ParamResolution, resolveParams } from "./params.ts";
+import { validateJoints } from "./joints.ts";
 
 export type Vec2 = [number, number];
 export type Vec3 = [number, number, number];
@@ -133,6 +134,7 @@ Placement: +Z up, mm. A primitive's origin is the center of its bottom face (sph
 pattern (one of): {linear:{count, step:[x,y,z]}}, {grid:{count:[nx,ny], step:[dx,dy]}}, {circular:{count, angle?, center?:[x,y]}}. Instance n (from 1) is <id>:<n>.
 Part fields (all optional): color "#rrggbb"; material (${Object.keys(MATERIALS).join(" ")}, or any slug with density g/cm³); print {down:"<flat face of this part>", qty?, spin?}; explode [x,y,z] direction; reference:true for a non-printing mating body (ghosted, clearance-checked, never exported).
 params {"wall":3,"lip":"wall*2"}: numbers in features may be expressions over params ("wall*2+1"; min max round floor ceil abs sqrt pi; names a-z0-9_). Edit: {"op":"params","set":{"wall":4}}.
+joints [{"id","type":"revolute"|"prismatic","part":<the part that moves>,"axis":"<round face: its axis | flat face: its normal>","range":[min,max] (deg or mm from the pose as written),"follows"?:<earlier joint>,"ratio"?}]: one joint per part; each range is swept for collisions. Edit: {"op":"add_joint","joint":{…}}; update/remove/rename by id.
 Refs: part | feature | feature.role | feature:n.role, e.g. base.top, mount-holes:2.wall.`;
 }
 
@@ -396,6 +398,7 @@ function validateConcrete(doc: CadDoc): Issue[] {
     });
     validatePartFields(part, pp, built, add);
   });
+  validateJoints(doc, add, claim, built);
   // Pattern ids live in the same namespace; also check that edge names don't matter globally (they're per feature).
   if (featureCount > LIMITS.features) add("parts", "too_big", `at most ${LIMITS.features} features per file`);
   if (total > LIMITS.totalInstances) add("parts", "too_big", `at most ${LIMITS.totalInstances} feature instances per file (patterns included)`);

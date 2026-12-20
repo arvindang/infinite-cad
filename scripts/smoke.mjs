@@ -2,7 +2,7 @@
 // Plays the agent: creates a model, claims and writes it, follows links to faces and
 // features, makes scoped edits, renames and removes features, and checks locks,
 // version conflicts, history (diffs, restores), comments, notes, the REST API, the WebSocket, the trash,
-// and assemblies (interference, gaps between parts, reference parts).
+// and assemblies (interference, gaps between parts, reference parts, joints and their motion).
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
@@ -459,6 +459,47 @@ const badRef = await call("write_model", { link: asmLink, tree: { units: "mm", p
   { id: "board", reference: true, print: { down: "board-pcb.bottom" }, features: [{ id: "board-pcb", type: "box", size: [20, 20, 2] }] },
 ] }, base_version: apart.saved.version }, true);
 ok(/reference part isn't printed/.test(badRef), "a reference part can't have print");
+
+// 17. motion: joints swept through their range
+const hingeTree = (range) => ({ units: "mm", parts: [
+  { id: "base", features: [
+    { id: "base-body", type: "box", size: [60, 40, 20] },
+    { id: "wall", type: "box", size: [60, 4, 60], position: [0, 22, 0] },
+    { id: "hinge-pin", type: "cylinder", diameter: 2, height: 4, rotation: [0, -90, 0], position: [36, 18, 24] },
+  ] },
+  { id: "lid", features: [{ id: "lid-body", type: "box", size: [60, 40, 3], position: [0, -2, 20] }] },
+  { id: "flap", features: [{ id: "flap-body", type: "box", size: [10, 4, 10], position: [0, -40, 0] }] },
+], joints: [
+  { id: "lid-hinge", type: "revolute", part: "lid", axis: "hinge-pin.side", range },
+  { id: "flap-hinge", type: "revolute", part: "flap", axis: "base-body.front", range: [-30, 30], follows: "lid-hinge", ratio: 0.2 },
+] });
+const box = await call("create_model", { name: "Hinged box", tree: hingeTree([0, 150]) });
+const boxLink = box.model_link;
+const lidM = box.motion?.find((m) => m.joint === "lid-hinge");
+ok(lidM && lidM.collides_at > 90 && lidM.collides_at < 150 && lidM.with?.join() === "lid,base" && lidM.refs?.[0]?.startsWith("lid-body"), `motion reports where the lid hits the wall (${lidM?.collides_at}°)`);
+ok(box.warnings.some((w) => /^joint "lid-hinge": lid hits base at [\d.]+° \(/.test(w)), "with a warning per colliding joint");
+ok(lidM.followers?.join() === "flap-hinge" && box.motion.length === 1, "followers ride with their driver, one sweep per driver");
+const boxRead = await call("get_model", { link: boxLink });
+ok(boxRead.motion?.[0]?.collides_at === lidM.collides_at && boxRead.tree.joints.length === 2, "get_model reports motion and keeps the joints");
+const fixed = await call("edit_features", { link: boxLink, ops: [{ op: "update", id: "lid-hinge", set: { range: [0, 90] } }], base_version: box.version, summary: "Stop the lid at 90°" });
+ok(fixed.motion?.[0]?.free === true && !fixed.warnings.some?.((w) => w.startsWith("joint ")), "a range that stays clear reports free and no warning");
+ok(fixed.saved.changed?.includes("lid-hinge") && fixed.touched?.some((t) => t.ref === "lid-hinge" && t.kind === "joint"), "the joint is reported as changed, with its facts");
+const jr = await call("resolve", { link: `${boxLink}#lid-hinge` });
+const j0 = jr.refs[0];
+ok(j0.status === "ok" && j0.kind === "joint" && j0.axis.direction.join() === "-1,0,0" && j0.axis.origin[2] === 24 && j0.motion?.free === true && jr.edit_scope.includes("lid-hinge"), "resolve on a joint link gives its world axis and sweep");
+ok((await call("resolve", { link: `${boxLink}#lid-hinge.side` })).refs[0].status === "unknown_role", "a joint has no faces");
+const rnj = await call("edit_features", { link: boxLink, ops: [{ op: "rename", id: "lid-hinge", to: "lid-pivot" }], base_version: fixed.saved.version });
+const afterRn = await call("get_model", { link: boxLink });
+ok(rnj.saved.renamed?.["lid-hinge"] === "lid-pivot" && afterRn.tree.joints[1].follows === "lid-pivot", "renaming a joint keeps follows pointing at it");
+const oldJ = await call("resolve", { link: `${boxLink}#lid-hinge` });
+ok(oldJ.refs[0].status === "renamed" && oldJ.refs[0].now === "lid-pivot" && oldJ.refs[0].kind === "joint", "and old joint links follow the rename");
+const badJ = await call("edit_features", { link: boxLink, ops: [{ op: "add_joint", joint: { id: "spin", type: "revolute", part: "lid", axis: "lid-body.top", range: [0, 10] } }] }, true);
+ok(/already moved by joint "lid-pivot"/.test(badJ), "a part moved by two joints is rejected");
+const addJ = await call("edit_features", { link: boxLink, ops: [{ op: "remove", id: "flap-hinge" }, { op: "add_joint", joint: { id: "flap-slide", type: "prismatic", part: "flap", axis: "flap-body.front", range: [0, 10] } }], base_version: rnj.saved.version });
+ok(addJ.saved.removed?.includes("flap-hinge") && addJ.motion?.some((m) => m.joint === "flap-slide" && m.free), "add_joint and remove on joints");
+const hist = await (await rest(`/api/models/${boxLink.split("/").pop()}/diff?from=${box.version}&to=${addJ.saved.version}`)).json();
+ok(hist.changes?.some((c) => c.kind === "joint" && c.id === "lid-pivot" && c.was === "lid-hinge"), "history diffs list joints (kind joint), renames followed");
+await rest(`/api/models/${boxLink.split("/").pop()}`, "DELETE");
 
 ws.close();
 await client.close();

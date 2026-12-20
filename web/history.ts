@@ -169,11 +169,11 @@ export function initHistory(host: ViewerHost) {
     if (!d.changes.length && !d.reordered.length) return `<p class="muted">No changes to the tree.</p>`;
     const lines: string[] = [];
     for (const c of d.changes) {
-      const type = c.kind === "part" ? "part" : ((c.value as { type?: string } | undefined)?.type ?? "feature");
-      if (c.change === "added") lines.push(`<li class="d-add"><span class="sign">+</span> ${keyBtn(c.id)} <span class="muted">${escapeHtml(type)}</span></li>`);
+      const type = c.kind === "part" ? "part" : c.kind === "joint" ? "joint" : ((c.value as { type?: string } | undefined)?.type ?? "feature");
+      if (c.change === "added") lines.push(`<li class="d-add"><span class="sign">+</span> ${c.kind === "joint" ? `<code>${escapeHtml(c.id)}</code>` : keyBtn(c.id)} <span class="muted">${escapeHtml(type)}</span></li>`);
       else if (c.change === "removed") lines.push(`<li class="d-rm"><span class="sign">−</span> <code>${escapeHtml(c.id)}</code> <span class="muted">${escapeHtml(type)}</span></li>`);
       else {
-        if (c.change === "renamed") lines.push(`<li class="d-ren"><code>${escapeHtml(c.was!)}</code> → ${keyBtn(c.id)}</li>`);
+        if (c.change === "renamed") lines.push(`<li class="d-ren"><code>${escapeHtml(c.was!)}</code> → ${c.kind === "joint" ? `<code>${escapeHtml(c.id)}</code>` : keyBtn(c.id)}</li>`);
         lines.push(...c.props.map((p) => propLine(c, p)));
       }
     }

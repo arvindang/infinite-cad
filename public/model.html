@@ -159,6 +159,19 @@
 <div class="cmp-bar" id="cmpBar" role="toolbar" aria-label="Compare versions" hidden></div>
 <!-- /history:panels -->
 <div class="sel-bar" id="selBar" role="status"></div>
+<!-- arrange:bar -->
+<div class="arrange-bar" id="arrangeBar" role="group" aria-label="Arrangement" hidden>
+  <div class="seg" title="Arrangement: assembled, exploded or laid out on the print plate (V, Shift+V back)">
+    <button class="btn" data-arr="assembled" aria-pressed="true">Assembled</button>
+    <button class="btn" data-arr="exploded" aria-pressed="false">Exploded</button>
+    <button class="btn" data-arr="plate" aria-pressed="false">Plate</button>
+  </div>
+  <kbd>V</kbd>
+  <input type="range" id="explodeAmt" min="0" max="100" step="1" aria-label="How far apart the parts are" title="How far apart the parts are" hidden>
+  <span class="note" id="plateNote" hidden></span>
+  <span class="iso" id="isoChip" hidden><span class="label">Isolated:</span> <span class="parts"></span><button class="btn" data-act="show-all" title="Show every part (I or Esc)">Show all <kbd>I</kbd></button></span>
+</div>
+<!-- /arrange:bar -->
 <div class="section-bar" id="sectionBar" role="group" aria-label="Section" hidden>
   <span class="label">Section</span>
   <div class="seg">

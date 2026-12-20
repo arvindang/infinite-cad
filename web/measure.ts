@@ -57,6 +57,16 @@ export function boxDims(box: THREE.Box3, gap: number, priority = 3): Dim[] {
   return out;
 }
 
+/** A dimension moved with its part (exploded, on the plate): points by the matrix, directions by its rotation. */
+export function transformDim(d: Dim, m: THREE.Matrix4): Dim {
+  const p = (v: THREE.Vector3) => v.clone().applyMatrix4(m);
+  const n = (v: THREE.Vector3) => v.clone().transformDirection(m);
+  return {
+    ...d, from: p(d.from), to: p(d.to), ext: d.ext.map(([a, b]) => [p(a), p(b)]), side: n(d.side),
+    circle: d.circle && { center: p(d.circle.center), normal: n(d.circle.normal), r: d.circle.r },
+  };
+}
+
 /** A unit vector perpendicular to n, as close to a world axis as possible (X, then Y, then Z). */
 function perpendicular(n: THREE.Vector3): THREE.Vector3 {
   for (const a of AXES) {

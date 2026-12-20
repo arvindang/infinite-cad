@@ -70,7 +70,7 @@ body.stale #view { filter: saturate(0.35) opacity(0.7); }
 .btn.primary { background: var(--accent); color: white; }
 .btn.danger { color: var(--danger); background: color-mix(in oklab, var(--danger) 12%, transparent); }
 /* keycaps: every action shows its key */
-.btn kbd, .sel-bar kbd, .toast kbd, .how kbd {
+.btn kbd, .sel-bar kbd, .toast kbd, .how kbd, .arrange-bar kbd {
   display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 4px;
   font: 600 11px/1 var(--font); color: var(--muted); background: var(--panel);
   border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 5px; white-space: nowrap;
@@ -200,6 +200,26 @@ body.tree-open .section-bar { left: calc(var(--tree) + 24px); }
 .section-bar input[type="range"] { width: 160px; accent-color: var(--accent); }
 .section-bar .at { font: 12px var(--mono); color: var(--muted); min-width: 11ch; white-space: nowrap; }
 
+/* ---------- arrangement: assembled / exploded / plate, isolate (web/arrange.ts) ---------- */
+.arrange-bar {
+  position: fixed; top: 60px; left: 12px; z-index: 8; max-width: calc(100vw - 24px);
+  display: flex; align-items: center; gap: 8px; padding: 4px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); white-space: nowrap;
+}
+.arrange-bar[hidden], .arrange-bar [hidden] { display: none; }
+body.tree-open .arrange-bar { left: calc(var(--tree) + 24px); }
+body.comparing .arrange-bar { display: none; }
+.arrange-bar .seg { display: flex; gap: 2px; }
+.arrange-bar .btn[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
+.arrange-bar > kbd { margin: 0 4px 0 -2px; }
+.arrange-bar input[type="range"] { width: 120px; accent-color: var(--accent); }
+.arrange-bar .note { font: 12px var(--mono); color: var(--muted); padding-right: 6px; }
+.arrange-bar .note .warn { color: var(--danger); font-weight: 600; }
+.arrange-bar .iso { display: flex; align-items: center; gap: 6px; padding-left: 8px; border-left: 1px solid var(--line); }
+.arrange-bar .iso .label { color: var(--muted); }
+.arrange-bar .iso .parts { font: 12px var(--mono); color: var(--accent); overflow: hidden; text-overflow: ellipsis; max-width: 24ch; }
+body.arrange-on .section-bar { top: 104px; }
+
 /* ---------- axis triad: which way X, Y, Z point; click an end to look along it ---------- */
 .triad { position: fixed; right: calc(var(--right-inset, 0px) + 12px); bottom: calc(var(--dock) + 12px); width: 112px; height: 112px; z-index: 7; overflow: visible; user-select: none; }
 .triad line { stroke-width: 2.5; stroke-linecap: round; }
@@ -281,7 +301,7 @@ body.tree-open .empty { padding-left: calc(var(--tree) + 24px); }
 /* ---------- phones: identity on top, tools in a dock at the thumb, view settings in a sheet ---------- */
 @media (max-width: 820px) {
   :root { --dock: calc(64px + env(safe-area-inset-bottom)); }
-  .not-phone, .bar kbd, .sel-bar kbd, .section-bar kbd, .tree-head kbd { display: none !important; }
+  .not-phone, .bar kbd, .sel-bar kbd, .section-bar kbd, .arrange-bar kbd, .tree-head kbd { display: none !important; }
   .bar { top: calc(8px + env(safe-area-inset-top)); left: calc(8px + env(safe-area-inset-left)); right: calc(8px + env(safe-area-inset-right)); }
   .bar, .tools, .view-sheet, .sel-bar { touch-action: none; }
   .bar .btn { height: 36px; }
@@ -323,6 +343,10 @@ body.tree-open .empty { padding-left: calc(var(--tree) + 24px); }
   body.tree-open .section-bar { left: 8px; }
   .section-bar input[type="range"] { flex: 1; min-width: 120px; }
   .triad { bottom: auto; top: calc(56px + env(safe-area-inset-top)); right: 4px; width: 92px; height: 92px; }
+  .arrange-bar { top: calc(60px + env(safe-area-inset-top)); left: 8px; max-width: calc(100vw - 112px); flex-wrap: wrap; }
+  body.tree-open .arrange-bar { left: 8px; }
+  .arrange-bar .btn { height: 34px; padding: 0 9px; }
+  .arrange-bar input[type="range"] { flex: 1; min-width: 90px; }
 }
 @media (max-width: 430px) {
   nav.tools .btn { padding: 0 8px; }

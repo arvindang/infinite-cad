@@ -4,29 +4,39 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { type Body, disposeBody, toBody } from "./mesh";
-import { type ExportFormat, FORMATS, exportBodies } from "./export";
+import { type ExportFormat, FORMATS, exportBodies, exportPlate, printable } from "./export";
 import type { RenderJob } from "./render";
 import { openRender } from "./render-view";
-import { type Dim, DimLayer, type Unit, UNITS, boxDims, faceDims, formatLength, pitchCircle } from "./measure";
+import { type Dim, DimLayer, type Unit, UNITS, boxDims, faceDims, formatLength, formatMass, pitchCircle, transformDim } from "./measure";
 import { Section } from "./section";
+import { ClashLayer } from "./clash";
 import type { BuildReply, BuildRequest } from "./kernel-worker";
 import type { StepReply, StepRequest } from "./step-worker";
-import { parseRef, type CadDoc, type Ref, type Vec3 } from "../src/schema.ts";
-import { type Look, looksByFeature } from "../src/appearance.ts";
+import { densityOf, parseRef, type CadDoc, type Ref, type Vec3 } from "../src/schema.ts";
+import { type Look, looksByFeature, partLook } from "../src/appearance.ts";
+import type { PartStats } from "../src/geometry.ts";
+import { paramsOf, resolvedDoc } from "../src/params.ts";
 import type { CameraPose, ModelState, ServerMessage, VersionDiff, VersionInfo, VersionPage, VersionTree } from "../src/collab.ts";
 import { $, MOD, copy, escapeHtml, prefs, rememberModel, toast, viewerId, wireCopyButtons } from "./shared";
-import type { Hit, HostEvent, SelAction, Split, Tool, ViewerHost } from "./host";
+import type { Hit, HostEvent, SelAction, Split, Tool, UrlParam, ViewerHost } from "./host";
+import type { BuildResult } from "../src/geometry.ts";
 import { initComments } from "./comments";
 import { initHistory } from "./history";
+import { initArrange } from "./arrange";
+import { initMotion } from "./motion";
+import type { JointMotion } from "../src/joints.ts";
 
 const modelId = location.pathname.split("/")[2] ?? "";
 const phone = matchMedia("(max-width: 820px)");
 const coarse = matchMedia("(pointer: coarse)");
 const query = new URLSearchParams(location.search);
 const linkedVersion = Number(query.get("v")) || 0;
-/** Params the modules own; syncUrl keeps them. ?v=N&pin opens vN pinned. */
-const URL_PARAMS = ["pin", "cmp", "c"] as const;
-type UrlParam = (typeof URL_PARAMS)[number];
+/** Params the modules own; syncUrl keeps them. ?v=N&pin opens vN pinned. arr/ex/iso (web/arrange.ts) and pose (web/motion.ts) are view state copied links keep. */
+const URL_PARAMS: UrlParam[] = ["pin", "cmp", "c", "arr", "ex", "iso", "pose"];
+const VIEW_PARAMS: UrlParam[] = ["arr", "ex", "iso", "pose"];
+/** k=v pairs; commas and colons stay readable (iso=lid,base, pose=hinge:90). */
+const urlQuery = (keys: UrlParam[]) => keys.filter((k) => urlParams.has(k))
+  .map((k) => (k === "pin" ? k : `${k}=${encodeURIComponent(urlParams.get(k)!).replace(/%2C/gi, ",").replace(/%3A/gi, ":")}`));
 const urlParams = new Map<UrlParam, string>();
 for (const k of URL_PARAMS) if (query.has(k)) urlParams.set(k, k === "pin" ? "1" : query.get(k)!);
 let pinned: number | null = urlParams.has("pin") && linkedVersion ? linkedVersion : null;
@@ -95,8 +105,12 @@ const material = new THREE.MeshStandardMaterial({
   clipShadows: true, // in Realistic, the half a section removes casts no shadow
 });
 const edgeMaterial = new THREE.LineBasicMaterial({ transparent: true, opacity: 0.55 });
-const clipped: THREE.Material[] = [material, edgeMaterial];
+// Reference parts (mating bodies, fixtures): ghosted, still pickable and linkable.
+const ghostMaterial = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85, metalness: 0, transparent: true, opacity: 0.28, depthWrite: false });
+const ghostEdgeMaterial = new THREE.LineBasicMaterial({ transparent: true, opacity: 0.2 });
+const clipped: THREE.Material[] = [material, edgeMaterial, ghostMaterial, ghostEdgeMaterial];
 const section = new Section(scene, clipped);
+const clashLayer = new ClashLayer(scene);
 // Parts with an appearance get a material per metalness/roughness (color stays in the vertex
 // colors, so highlights work the same) and a room to reflect: metal needs one.
 let roomEnv: THREE.Texture | null = null;
@@ -166,7 +180,7 @@ function setRealistic(on: boolean) {
   keyLight.visible = ground.visible = on;
   for (const m of lookMaterials.values()) m.envMapIntensity = on ? 0.8 : 0.6;
   for (const m of bodyMaterials()) m.needsUpdate = true;
-  for (const b of bodies) b.edges.visible = !bodiesHidden && !on;
+  for (const b of bodies) b.edges.visible = bodyShown(b) && !on;
   if (grid) grid.visible = !on;
   $("#realBtn").setAttribute("aria-pressed", String(on));
   needsRender = true;
@@ -183,6 +197,26 @@ let allRefs: string[] = [];
 const refInfo = new Map<string, { ref: Ref; body: Body; index: number }>();
 const partOfFeature = new Map<string, string>();
 const partIds = new Set<string>();
+let partStats: Record<string, PartStats> = {}; // from the build on screen: volumes for mass
+// per-part placement (web/arrange.ts): model -> world matrices and which parts are shown
+let partMatrices = new Map<string, THREE.Matrix4>();
+let partMatrixWhy = "";
+let partShownFn: ((part: string) => boolean) | null = null;
+let sceneBoxFn: (() => THREE.Box3 | null) | null = null;
+let lastBuild: BuildResult | null = null;
+let lastMotion: JointMotion[] = [];
+const bodyShown = (b: Body) => !bodiesHidden && (partShownFn?.(b.id) ?? true);
+function placeBody(b: Body) {
+  const m = partMatrices.get(b.id);
+  for (const o of [b.mesh, b.edges]) {
+    o.matrixAutoUpdate = false;
+    if (m) o.matrix.copy(m);
+    else o.matrix.identity();
+    o.matrixWorld.copy(o.matrix); // direct children of the scene: picking right away, before a render
+    o.visible = bodyShown(b);
+  }
+}
+const bodyMatrix = (b: Body) => partMatrices.get(b.id) ?? null;
 
 function setModel(meshes: Body[], next: CadDoc) {
   for (const b of bodies) {
@@ -192,9 +226,9 @@ function setModel(meshes: Body[], next: CadDoc) {
   bodies = meshes;
   doc = next;
   for (const b of bodies) {
-    b.mesh.visible = !bodiesHidden;
-    b.edges.visible = !bodiesHidden && !realistic;
-    b.mesh.castShadow = b.mesh.receiveShadow = true; // only drawn while realistic
+    placeBody(b);
+    b.edges.visible &&= !realistic;
+    b.mesh.castShadow = b.mesh.receiveShadow = !([] as THREE.Material[]).concat(b.mesh.material).includes(ghostMaterial); // only drawn while realistic; ghosts cast none
     scene.add(b.mesh, b.edges);
   }
   hoverKey = null;
@@ -264,11 +298,11 @@ const flashC = new THREE.Color();
 function paintRef(b: Body, r: number) {
   const ref = b.refs[r];
   const p = pal();
-  const look = b.looks[r];
-  tmp.setHex(look ? parseInt(look.color.slice(1), 16) : p.body);
+  const own = b.looks[r];
+  tmp.setHex(own ? parseInt(own.color.slice(1), 16) : p.body);
   accentC.setHex(p.accent);
   const sel = selectedRefs.has(ref), hov = hoverRefs.has(ref);
-  if (sel) tmp.lerp(accentC, hov ? 0.9 : 0.75);
+  if (sel) tmp.lerp(accentC, own ? (hov ? 1 : 0.9) : hov ? 0.9 : 0.75); // a colored part needs more to read as selected
   else if (hov) tmp.lerp(accentC, 0.35);
   else if (pulseRefs.has(ref)) tmp.lerp(accentC, pulseAmt);
   const f = flashAmt.get(ref);
@@ -290,6 +324,7 @@ function paintAll() {
   const p = pal();
   scene.background = new THREE.Color(p.bg);
   edgeMaterial.color.setHex(p.edge);
+  ghostEdgeMaterial.color.setHex(p.edge);
   needsRender = true;
 }
 function repaint(refs: Iterable<string>) {
@@ -316,8 +351,7 @@ function setSelection(keys: string[], opts: { fit?: boolean; hash?: boolean } = 
 }
 /** The address bar is always the link you'd copy, plus the modules' params (pinned version, compare, thread). */
 function syncUrl() {
-  const q = [shownVersion ? `v=${shownVersion}` : "", ...URL_PARAMS.filter((k) => urlParams.has(k)).map((k) => (k === "pin" ? k : `${k}=${encodeURIComponent(urlParams.get(k)!)}`))]
-    .filter(Boolean).join("&");
+  const q = [shownVersion ? `v=${shownVersion}` : "", ...urlQuery(URL_PARAMS)].filter(Boolean).join("&");
   const url = `/m/${modelId}${q ? `?${q}` : ""}${selection.length ? `#${selection.join(",")}` : ""}`;
   if (location.pathname + location.search + location.hash !== url) history.replaceState(null, "", url);
 }
@@ -352,13 +386,15 @@ function pickHit(x: number, y: number): Hit | null {
   ndc.set(((x - r.left) / r.width) * 2 - 1, -((y - r.top) / r.height) * 2 + 1);
   raycaster.setFromCamera(ndc, camera);
   raycaster.firstHitOnly = !section.on; // sectioned: the first hit on the kept side
-  const hit = raycaster.intersectObjects(bodies.map((b) => b.mesh), false).find((h) => section.keeps(h.point));
+  const hit = raycaster.intersectObjects(bodies.filter(bodyShown).map((b) => b.mesh), false).find((h) => section.keeps(h.point));
   if (!hit?.face) return null;
   const b = bodies.find((x) => x.mesh === hit.object)!;
   // The BVH reorders the index it adds, so faceIndex isn't our triangle order; the
   // non-indexed positions are (vertex / 3 = triangle).
   const ref = b.refs[b.triRef[Math.floor(hit.face.a / 3)]];
-  return { ref, point: hit.point, normal: hit.face.normal.clone().transformDirection(hit.object.matrixWorld), distance: hit.distance };
+  // model coordinates: a moved part (exploded, plate) hits where the face is in the tree
+  const point = bodyMatrix(b) ? hit.object.worldToLocal(hit.point.clone()) : hit.point;
+  return { ref, point, normal: hit.face.normal.clone(), distance: hit.distance };
 }
 const pickAt = (x: number, y: number): string | null => pickHit(x, y)?.ref ?? null;
 /** A click picks the face; Option picks the level around it (its instance or feature). */
@@ -439,7 +475,8 @@ function flyTo(target: THREE.Vector3, position: THREE.Vector3) {
 function landNow() {
   if (anim) anim.t0 = -1e9;
 }
-function boxOfRefs(refs: string[]) {
+/** Where refs are drawn (model = where they are in the tree, ignoring moved parts). */
+function boxOfRefs(refs: string[], model = false) {
   const box = new THREE.Box3();
   const v = new THREE.Vector3();
   for (const ref of refs) {
@@ -447,9 +484,18 @@ function boxOfRefs(refs: string[]) {
     if (!info) continue;
     const pos = info.body.mesh.geometry.attributes.position.array as Float32Array;
     const { start, count } = info.body.range[info.index];
-    for (let i = start; i < start + count; i++) box.expandByPoint(v.fromArray(pos, i * 3));
+    const m = model ? null : bodyMatrix(info.body);
+    for (let i = start; i < start + count; i++) {
+      v.fromArray(pos, i * 3);
+      box.expandByPoint(m ? v.applyMatrix4(m) : v);
+    }
   }
   return box;
+}
+/** What fitAll frames: everything shown where it's drawn, or the arrangement's own box (the plate and its bed). */
+function sceneBox() {
+  const own = sceneBoxFn?.();
+  return own && !own.isEmpty() ? own : boxOfRefs(allRefs.filter((r) => bodyShown(refInfo.get(r)!.body)));
 }
 function fitBox(box: THREE.Box3, dir?: THREE.Vector3) {
   if (box.isEmpty()) return;
@@ -462,7 +508,7 @@ function fitBox(box: THREE.Box3, dir?: THREE.Vector3) {
   flyTo(sphere.center.clone(), sphere.center.clone().addScaledVector(d, dist));
 }
 const fitRefs = (refs: string[]) => fitBox(boxOfRefs(refs));
-const fitAll = (dir?: THREE.Vector3) => fitBox(boxOfRefs(allRefs), dir);
+const fitAll = (dir?: THREE.Vector3) => fitBox(sceneBox(), dir);
 const fitSelectionOrAll = () => (selectedRefs.size ? fitRefs([...selectedRefs]) : fitAll());
 // +Z up, front looks along +Y (box front is -Y)
 const VIEWS: Record<string, [number, number, number]> = {
@@ -608,7 +654,9 @@ controls.addEventListener("end", () => {
   if (want.dot(have) < 0.9995) markView(null);
 });
 function sizeGrid() {
-  const box = boxOfRefs(allRefs);
+  // the ground under every part (isolating doesn't move it), or the arrangement's own (the plate)
+  const own = sceneBoxFn?.();
+  const box = own && !own.isEmpty() ? own : boxOfRefs(allRefs);
   if (box.isEmpty()) box.set(new THREE.Vector3(-50, -50, 0), new THREE.Vector3(50, 50, 0));
   const size = box.getSize(new THREE.Vector3());
   const span = Math.ceil((Math.max(size.x, size.y) * 3) / 100) * 100 || 200;
@@ -634,7 +682,7 @@ const buildWaiters = new Map<number, () => void>(); // seq -> resolve, for showV
 function requestBuild(version: number, tree: CadDoc, extra: { changed?: string[]; summary?: string } = {}) {
   building = { seq: ++seq, version, tree, ...extra };
   renderSelBar();
-  worker.postMessage({ seq, doc: tree } satisfies BuildRequest);
+  worker.postMessage({ seq, doc: tree, clashes: true } satisfies BuildRequest);
   return seq;
 }
 function settleBuilds(upTo = Infinity) {
@@ -671,9 +719,15 @@ function built(r: BuildReply, job: NonNullable<typeof building>) {
   errors = r.errors;
   const before = shownVersion;
   shownVersion = job.version;
+  lastBuild = { ok: r.ok, issues: r.issues, errors: r.errors, bodies: r.bodies, parts: r.parts ?? {}, features: r.features ?? {}, designedRefs: [], ms: r.ms, ...(({ doc, values, uses, drivenBy }) => ({ doc, params: { values, uses, drivenBy } }))(paramsOf(job.tree)) };
+  lastMotion = r.motion ?? [];
+  partStats = r.parts;
+  const reference = new Set(job.tree.parts.filter((p) => p.reference).map((p) => p.id));
   const looks = looksByFeature(job.tree);
   const lookOf = (ref: string) => looks.get(parseRef(ref)?.id ?? "") ?? null;
-  setModel(r.bodies.map((m) => toBody(m, materialFor, edgeMaterial, lookOf)), job.tree);
+  setModel(r.bodies.map((m) => (reference.has(m.bodyId) ? toBody(m, ghostMaterial, ghostEdgeMaterial, lookOf) : toBody(m, materialFor, edgeMaterial, lookOf))), job.tree);
+  clashLayer.set(r.clashes);
+  if (clashLayer.on && !r.clashes.length) setClashes(false), toast("No parts overlap now", 1500);
   renderTree();
   const first = firstBuild && bodies.length > 0;
   if (!first) {
@@ -808,7 +862,7 @@ function renderTree() {
   }
   const role = (key: string, label: string) => `<li><button class="row role" data-key="${key}"><span class="id">${label}</span></button></li>`;
   treeEl.innerHTML = !doc.parts.length ? `<li class="none">No parts yet</li>` : doc.parts.map((part) => `
-    <li><button class="row part ${errored.has(part.id) ? "err" : ""}" data-key="${part.id}"><span class="id">${part.id}</span><span class="op">${escapeHtml(part.name ?? "part")}</span></button>
+    <li><button class="row part ${errored.has(part.id) ? "err" : ""}" data-key="${part.id}" title="${escapeHtml(partTitle(part.id))}">${partLook(part) ? `<span class="swatch" style="background:${partLook(part)!.color}"></span>` : ""}<span class="id">${part.id}</span><span class="op">${escapeHtml([part.name ?? "part", massOf(part.id) != null ? formatMass(massOf(part.id)!, unit) : ""].filter(Boolean).join(" · "))}</span></button>
       <ol>${part.features.map((f) => {
         const refs = present.get(f.id) ?? [];
         const instances = [...new Set(refs.map((r) => r.instance).filter((n): n is number => n != null))].sort((a, b) => a - b);
@@ -825,6 +879,18 @@ function renderTree() {
     </li>`).join("");
   markTree();
   emit("tree");
+}
+/** Grams, when the part has a material or density and built. */
+function massOf(id: string): number | null {
+  const p = doc.parts.find((x) => x.id === id), s = partStats[id];
+  const d = p ? densityOf(p) : null;
+  return p && s && d != null ? (s.volume * d) / 1000 : null;
+}
+function partTitle(id: string): string {
+  const p = doc.parts.find((x) => x.id === id), s = partStats[id], m = massOf(id);
+  if (!p || !s) return "";
+  const vol = unit === "in" ? `${Number((s.volume / 16387.064).toFixed(3))} in³` : unit === "m" ? `${Number((s.volume / 1e9).toPrecision(4))} m³` : `${Number((s.volume / 1000).toFixed(2))} cm³`;
+  return [p.material, vol, m != null ? formatMass(m, unit) : ""].filter(Boolean).join(" · ");
 }
 /** Selection and hover classes only: the tree's markup is rebuilt per version, not per click. */
 function markTree() {
@@ -895,7 +961,10 @@ function setTreeOpen(on: boolean) {
 }
 
 // ---------- selection bar ----------
-const link = () => `${location.origin}/m/${modelId}${shownVersion ? `?v=${shownVersion}` : ""}${selection.length ? `#${selection.join(",")}` : ""}`;
+const link = () => {
+  const q = [shownVersion ? `v=${shownVersion}` : "", ...urlQuery(VIEW_PARAMS)].filter(Boolean).join("&");
+  return `${location.origin}/m/${modelId}${q ? `?${q}` : ""}${selection.length ? `#${selection.join(",")}` : ""}`;
+};
 function renderSelBar() {
   const bar = $("#selBar");
   const n = selection.length;
@@ -919,7 +988,7 @@ function renderSelBar() {
   const hint = selHint?.();
   if (hint) return void (bar.innerHTML = `<span class="hint">${hint}</span>`);
   bar.innerHTML = measuring && doc.parts.length && !(building && firstBuild)
-    ? `<span class="hint">Measuring every part · <b>${coarse.matches ? "Tap" : "Click"}</b> a face to measure only it${coarse.matches ? "" : ` · <kbd>U</kbd> ${unit}`}</span>`
+    ? `<span class="hint">Measuring every part${totalMass() != null ? ` · ${formatMass(totalMass()!, unit)}` : ""} · <b>${coarse.matches ? "Tap" : "Click"}</b> a face to measure only it${coarse.matches ? "" : ` · <kbd>U</kbd> ${unit}`}</span>`
     : building && firstBuild
     ? `<span class="hint"><span class="pulse"></span> Building…</span>`
     : !doc.parts.length
@@ -939,6 +1008,11 @@ $("#selBar").addEventListener("click", (e) => {
   if (act === "parent") setSelection(selection.map((k) => parent(k) ?? k));
   selActions.find((a) => a.act === act)?.run();
 });
+/** Mass of every part that has one (null when none does). */
+function totalMass(): number | null {
+  const ms = doc.parts.map((p) => massOf(p.id)).filter((m): m is number => m != null);
+  return ms.length ? ms.reduce((a, b) => a + b, 0) : null;
+}
 function copyLink() {
   const n = selection.length;
   copy(link(), n ? `Copied link to ${n === 1 ? selection[0] : `${n} refs`}` : "Copied model link");
@@ -947,7 +1021,8 @@ function copyLink() {
 // ---------- deep links ----------
 /** Select the link's refs and frame them. A face that's gone falls back to its feature. */
 function applyHash(): boolean {
-  const keys = decodeURIComponent(location.hash.slice(1)).split(",").map((s) => s.trim()).filter(Boolean);
+  const joints = new Set((doc.joints ?? []).map((j) => j.id)); // joints have no geometry to select
+  const keys = decodeURIComponent(location.hash.slice(1)).split(",").map((s) => s.trim()).filter((k) => k && !joints.has(k));
   if (!keys.length) return false;
   const resolved = keys.map((k) => resolveKey(k) ?? k);
   const fellBack = keys.filter((k, i) => resolved[i] !== k);
@@ -1013,6 +1088,18 @@ function setXray(on: boolean) {
   $("#xrayBtn").setAttribute("aria-pressed", String(on));
   needsRender = true;
 }
+// ---------- clashes ----------
+function setClashes(on: boolean) {
+  if (on && partMatrices.size) return void toast("Clashes show in the Assembled view: press V", 2200);
+  if (on && !clashLayer.count) return void toast("No parts overlap", 1500);
+  clashLayer.show(on);
+  $("#clashBtn").setAttribute("aria-pressed", String(on));
+  if (on) {
+    const lines = clashLayer.list.slice(0, 4).map((c) => `<code>${escapeHtml(c.parts[0])}</code> and <code>${escapeHtml(c.parts[1])}</code> overlap ${c.volume_mm3} mm³`);
+    toast(lines.join("<br>") + (clashLayer.count > 4 ? `<br>and ${clashLayer.count - 4} more` : ""), 3500);
+  }
+  needsRender = true;
+}
 // ---------- section ----------
 /** A face aim keeps its own normal and position along it, so flipping doesn't change what the readout means. */
 type SectionAim = { kind: "axis"; axis: 0 | 1 | 2 } | { kind: "face"; ref: string; normal: THREE.Vector3; d0: number; flat: boolean };
@@ -1055,6 +1142,7 @@ function aimFace(): boolean {
   return true;
 }
 function setSection(on: boolean) {
+  if (on && partMatrices.size) return void toast(partMatrixWhy || "Section works on the assembled model", 2200);
   if (on && !section.on) {
     // the selected face, else the axis you're looking along most
     if (!aimFace()) {
@@ -1118,7 +1206,7 @@ let gapCache = 0;
 /** How far dimension lines stand off the model: a share of its size, the same for every face. */
 function modelGap() {
   if (!gapCache) {
-    const size = boxOfRefs(allRefs).getSize(new THREE.Vector3());
+    const size = boxOfRefs(allRefs, true).getSize(new THREE.Vector3());
     gapCache = Math.max(Math.max(size.x, size.y, size.z) * 0.06, 1);
   }
   return gapCache;
@@ -1133,11 +1221,17 @@ function dimsOfFace(ref: string) {
   }
   return d;
 }
+/** A face's dimensions where it's drawn (moved with its part). */
+function shownDimsOfFace(ref: string): Dim[] {
+  const m = bodyMatrix(refInfo.get(ref)!.body);
+  const dims = dimsOfFace(ref).dims;
+  return m ? dims.map((d) => transformDim(d, m)) : dims;
+}
 /** A box's X/Y/Z, plus the Ø of every round wall inside it (which give way to the box when labels collide). */
 function dimsOfRefs(refs: string[], priority: number): Dim[] {
   const round = refs.flatMap((r) => {
     const f = dimsOfFace(r);
-    return f.shape === "cylinder" ? f.dims.filter((d) => d.dia).map((d) => ({ ...d, priority: priority - 1 })) : [];
+    return f.shape === "cylinder" ? shownDimsOfFace(r).filter((d) => d.dia).map((d) => ({ ...d, priority: priority - 1 })) : [];
   });
   return [...boxDims(boxOfRefs(refs), modelGap(), priority), ...round];
 }
@@ -1163,13 +1257,15 @@ function centroidOf(refs: string[]): THREE.Vector3 | null {
 /** The pitch circle of each circular pattern (of the given features, else all), from where its instances landed. */
 function pitchDims(ids?: Set<string>): Dim[] {
   const out: Dim[] = [];
-  for (const p of doc.parts) for (const f of p.features) {
+  for (const p of resolvedDoc(doc).parts) for (const f of p.features) {
     const n = f.pattern?.circular?.count ?? 0;
     if (n < 2 || (ids && !ids.has(f.id))) continue;
     const centers: THREE.Vector3[] = [];
+    const m = partMatrices.get(p.id);
+    if (!(partShownFn?.(p.id) ?? true)) continue;
     for (let i = 1; i <= n; i++) {
       const c = centroidOf(expand(`${f.id}:${i}`));
-      if (c) centers.push(c);
+      if (c) centers.push(m ? c.applyMatrix4(m) : c);
     }
     const d = centers.length === n ? pitchCircle(centers) : null;
     if (d) out.push(d);
@@ -1194,10 +1290,10 @@ function refreshDims() {
   const pitch = selection.length ? pitchDims(selectedFeatures()) : measuring ? pitchDims() : [];
   const dims: Dim[] = !measuring ? pitch : [
     ...(!selection.length
-      ? bodies.flatMap((b) => dimsOfRefs(b.refs, 3))
+      ? bodies.filter(bodyShown).flatMap((b) => dimsOfRefs(b.refs, 3))
       : selection.flatMap((key) => {
-        const refs = expand(key);
-        if (refs.length === 1) return dimsOfFace(refs[0]).dims;
+        const refs = expand(key).filter((r) => bodyShown(refInfo.get(r)!.body));
+        if (refs.length === 1) return shownDimsOfFace(refs[0]);
         return refs.length ? dimsOfRefs(refs, 4) : [];
       })),
     ...pitch,
@@ -1233,6 +1329,7 @@ function cycleUnit() {
   if (!measuring) setMeasuring(true);
   else refreshDims(), renderSelBar();
   if (section.on) renderSection();
+  renderTree(); // masses follow the units
   toast(`Units: ${unit === "in" ? "inches" : unit === "m" ? "metres" : "millimetres"}`, 900);
 }
 $("#unitLabel").textContent = unit;
@@ -1276,11 +1373,11 @@ function stepRequest(req: Omit<StepRequest, "seq">): Promise<StepReply> {
   });
 }
 /** Exact B-rep STEP; falls back to the faceted one (and says so) if OpenCascade can't do it. */
-async function exactStep(tree: CadDoc, title: string): Promise<{ blob: Blob; note?: string }> {
+async function exactStep(tree: CadDoc, title: string, out: Body[]): Promise<{ blob: Blob; note?: string }> {
   const r = await stepRequest({ doc: tree, format: "step" });
   if ("file" in r) return { blob: new Blob([r.file], { type: "model/step" }) };
   console.warn("exact STEP failed:", r.error);
-  return { blob: await exportBodies("step", bodies, title), note: `faceted: exact STEP failed (${r.error})` };
+  return { blob: await exportBodies("step", out, title), note: `faceted: exact STEP failed (${r.error})` };
 }
 /** DXF of flat-face outlines from the exact solid: the selected flat faces or parts, else every part. */
 async function exactDxf(tree: CadDoc): Promise<{ blob: Blob; note?: string }> {
@@ -1291,6 +1388,8 @@ async function exactDxf(tree: CadDoc): Promise<{ blob: Blob; note?: string }> {
 async function exportAs(id: ExportFormat["id"]) {
   closeExportMenu();
   if (!bodies.length) return void toast("Nothing to export yet");
+  const out = printable(doc, bodies);
+  if (!out.bodies.length) return void toast("Only reference parts here, and they aren't exported");
   const f = FORMATS.find((x) => x.id === id)!;
   const title = state?.name || "model";
   const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "model";
@@ -1301,9 +1400,10 @@ async function exportAs(id: ExportFormat["id"]) {
   }
   let blob: Blob, note: string | undefined;
   try {
-    if (id === "step") ({ blob, note } = await exactStep(doc, title));
-    else if (id === "dxf") ({ blob, note } = await exactDxf(doc));
-    else blob = await exportBodies(id, bodies, title);
+    if (id === "step") ({ blob, note } = await exactStep(out.doc, title, out.bodies));
+    else if (id === "dxf") ({ blob, note } = await exactDxf(out.doc));
+    else if (id === "plate") ({ blob, note } = exportPlate(out.bodies, out.doc));
+    else blob = await exportBodies(id, out.bodies, title);
   } catch (err) {
     console.error(err);
     const why = id === "dxf" && err instanceof Error ? ` (${escapeHtml(err.message)})` : "";
@@ -1316,17 +1416,27 @@ async function exportAs(id: ExportFormat["id"]) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   toast(`Downloading ${escapeHtml(file)}${note ? ` (${escapeHtml(note)})` : ""}`, note ? 6000 : undefined);
 }
-/** The view as plain data for the path tracer: the visible area (between the panels) at up to 2x, same camera, every part. */
+/** The view as plain data for the path tracer: the visible area (between the panels) at up to 2x, same camera, every shown part where it's drawn (reference parts left out). */
 function renderJob(): RenderJob {
   const dpr = Math.min(devicePixelRatio, 2);
   const w = Math.max(1, canvas.clientWidth - panelInset() - rightInset), h = Math.max(1, canvas.clientHeight);
   const hex = (n: number) => `#${n.toString(16).padStart(6, "0")}`;
-  const meshes = bodies.map((b) => {
+  const reference = new Set(doc.parts.filter((p) => p.reference).map((p) => p.id));
+  const shown = bodies.filter((b) => bodyShown(b) && !reference.has(b.id));
+  const meshes = shown.map((b) => {
     const g = b.mesh.geometry;
     const ix = g.index?.array;
+    const m = bodyMatrix(b);
+    let position = g.attributes.position.array as Float32Array, normal = g.attributes.normal.array as Float32Array;
+    if (m) { // bake the placement (exploded view, plate) into copies
+      const pa = (g.attributes.position as THREE.BufferAttribute).clone().applyMatrix4(m);
+      const na = (g.attributes.normal as THREE.BufferAttribute).clone().applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(m));
+      position = pa.array as Float32Array;
+      normal = na.array as Float32Array;
+    }
     return {
-      position: g.attributes.position.array as Float32Array,
-      normal: g.attributes.normal.array as Float32Array,
+      position,
+      normal,
       index: ix ? Uint32Array.from(ix) : null, // a copy: the tracer reorders the index it gets, and this one backs picking
       groups: g.groups.map((gr) => ({
         start: gr.start, count: gr.count,
@@ -1334,7 +1444,7 @@ function renderJob(): RenderJob {
       })),
     };
   });
-  const box = boxOfRefs(allRefs);
+  const box = boxOfRefs(allRefs.filter((r) => shown.includes(refInfo.get(r)!.body)));
   const center = box.getCenter(new THREE.Vector3());
   const r = Math.max(box.getSize(new THREE.Vector3()).length() / 2, 10);
   const bg = hex(pal().bg);
@@ -1518,6 +1628,7 @@ $("#sectionPos").addEventListener("input", (e) => {
   needsRender = true;
 });
 $("#measureBtn").addEventListener("click", () => setMeasuring(!measuring));
+$("#clashBtn").addEventListener("click", () => setClashes(!clashLayer.on));
 $("#orthoBtn").addEventListener("click", () => setOrtho(!orthoOn));
 $("#unitBtn").addEventListener("click", cycleUnit);
 $("#treeBtn").addEventListener("click", () => setTreeOpen(!document.body.classList.contains("tree-open")));
@@ -1548,6 +1659,7 @@ addEventListener("keydown", (e) => {
     else if (selection.length) setSelection([]);
     else if (measuring) setMeasuring(false);
     else if (section.on) setSection(false);
+    else if (clashLayer.on) setClashes(false);
     else if (xray) setXray(false);
     else if (multi) (multi = false), renderSelBar();
   } else if (del && e.shiftKey) deleteModel();
@@ -1560,6 +1672,7 @@ addEventListener("keydown", (e) => {
   else if (e.code === "KeyS") setSection(!section.on);
   else if (e.code === "KeyP") setOrtho(!orthoOn), toast(orthoOn ? "Orthographic" : "Perspective", 700);
   else if (e.code === "KeyM") setMeasuring(!measuring);
+  else if (e.code === "KeyK") setClashes(!clashLayer.on);
   else if (e.code === "KeyU") cycleUnit();
   else if (e.code === "KeyB" && e.shiftKey) toggleAllFeatures();
   else if (e.code === "KeyB") setTreeOpen(!document.body.classList.contains("tree-open"));
@@ -1639,6 +1752,7 @@ function loop(now: number) {
   if (needsRender) {
     needsRender = false;
     section.group.visible = section.on && !bodiesHidden;
+    clashLayer.group.visible = clashLayer.on && !bodiesHidden;
     if (split) renderSplit(split);
     else renderer.render(scene, camera);
     updateTriad();
@@ -1780,12 +1894,49 @@ const host: ViewerHost = {
   setBodiesHidden(on) {
     bodiesHidden = on;
     for (const b of bodies) {
-      b.mesh.visible = !on;
-      b.edges.visible = !on && !realistic;
+      b.mesh.visible = bodyShown(b);
+      b.edges.visible = bodyShown(b) && !realistic;
     }
     if (on) setHover(null), (tip.hidden = true);
     needsRender = true;
+    emit("bodies");
   },
+  bodiesHidden: () => bodiesHidden,
+  bodies: () => bodies.map(({ id, mesh, edges }) => ({ id, mesh, edges })),
+  buildResult: () => lastBuild,
+  motion: () => lastMotion,
+  setPartMatrices(m, why) {
+    const was = partMatrices.size > 0;
+    partMatrices = m ?? new Map();
+    partMatrixWhy = why ?? "";
+    for (const b of bodies) placeBody(b);
+    if (partMatrices.size && section.on) setSection(false), toast(partMatrixWhy || "Section is off while parts are moved", 2200);
+    if (partMatrices.size && clashLayer.on) setClashes(false);
+    if (partMatrices.size || was) refreshDims();
+    moveDirty = true; // what's under the cursor moved
+    needsRender = true;
+  },
+  setPartShown(fn) {
+    partShownFn = fn;
+    for (const b of bodies) placeBody(b);
+    if (hoverKey && !expand(hoverKey).some((r) => bodyShown(refInfo.get(r)!.body))) setHover(null);
+    refreshDims();
+    moveDirty = true;
+    needsRender = true;
+  },
+  partShown: (part) => partShownFn?.(part) ?? true,
+  toWorld(key, p) {
+    const r = expand(key)[0];
+    const b = r ? refInfo.get(r)!.body : bodies.find((x) => x.id === key);
+    if (!b || !bodyShown(b)) return null;
+    const m = bodyMatrix(b);
+    return m ? p.clone().applyMatrix4(m) : p.clone();
+  },
+  setSceneBox(fn) {
+    sceneBoxFn = fn;
+    sizeGrid();
+  },
+  fitAll: () => fitAll(),
   setMeasuring,
   claimSheet,
   releaseSheet,
@@ -1828,5 +1979,7 @@ sizeGrid();
 paintAll();
 initComments(host);
 initHistory(host);
+const arrange = initArrange(host);
+initMotion(host, arrange);
 requestAnimationFrame(loop);
 load().then(connect);

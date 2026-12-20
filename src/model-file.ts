@@ -3,7 +3,7 @@ import { newCommentId, newLockToken, newThreadId } from "./ids.ts";
 import type { Env } from "./index.ts";
 import { track } from "./analytics.ts";
 import { type CadDoc, type Issue, type Vec3, emptyDoc, formatRef, parseRef, validate } from "./schema.ts";
-import { type EditOp, allIds, applyOps, canonical, diff, findFeature, propertyDiff, refProblem } from "./tree.ts";
+import { type EditOp, allIds, applyOps, canonical, diff, findFeature, findJoint, propertyDiff, refProblem } from "./tree.ts";
 import {
   type AuthorKind, type CameraPose, type ClaimStatus, type FactsSnapshot, type ModelNotes, type ModelState, type OrphanedComment,
   type RefTarget, type RestoreResult, type ServerMessage, type Thread, type ThreadStatus, type TrashedModel, type VersionDetail,
@@ -55,6 +55,8 @@ export interface CommitResult {
   changed: string[];
   removed: string[];
   renames: Record<string, string>;
+  /** Param names added, changed or removed. */
+  params: string[];
   warnings: string[];
   unchanged: boolean;
   /** Open threads this write detached (their ref was removed or no longer resolves). */
@@ -667,10 +669,10 @@ export class CadModel extends DurableObject<Env> {
       this.broadcast(this.claimMessage());
     };
 
-    if (!d.added.length && !d.changed.length && !d.removed.length) {
+    if (!d.added.length && !d.changed.length && !d.removed.length && !d.params.length) {
       finish();
       return {
-        version: cur, tree: prev, added: [], changed: [], removed: [], renames: {}, unchanged: true,
+        version: cur, tree: prev, added: [], changed: [], removed: [], renames: {}, params: [], unchanged: true,
         warnings: ["Nothing changed: the tree is the same as v" + cur + "."], orphaned: [], openComments: this.openCount(),
       };
     }
@@ -699,7 +701,7 @@ export class CadModel extends DurableObject<Env> {
     this.sql.exec("DELETE FROM aliases WHERE old_id = new_id");
     for (const id of removed) {
       const loc = findFeature(prev, id);
-      const was = canonical(loc ? loc.feature : prev.parts.find((p) => p.id === id) ?? null);
+      const was = canonical(loc ? loc.feature : prev.parts.find((p) => p.id === id) ?? findJoint(prev, id) ?? null);
       // links that followed a rename to this id are gone with it
       this.sql.exec("UPDATE aliases SET new_id = NULL, version = ?, was = ? WHERE new_id = ?", version, was, id);
       this.sql.exec(
@@ -715,6 +717,7 @@ export class CadModel extends DurableObject<Env> {
       removed,
       renames,
       restoredFrom: opts.restoredFrom ?? null,
+      ...(d.params.length ? { params: d.params } : {}),
     };
     this.sql.exec(
       "INSERT INTO versions (version, tree, summary, changed, by, created_at, detail) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -744,7 +747,7 @@ export class CadModel extends DurableObject<Env> {
       if (Object.keys(moved).length) this.broadcast({ type: "thread-targets", version, targets: moved });
     }
     finish();
-    return { version, tree, added: d.added, changed: d.changed, removed, renames, warnings, unchanged: false, orphaned, openComments: this.openCount() };
+    return { version, tree, added: d.added, changed: d.changed, removed, renames, params: d.params, warnings, unchanged: false, orphaned, openComments: this.openCount() };
   }
 
   // ---------- comments ----------

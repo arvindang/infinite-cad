@@ -1,7 +1,7 @@
 // Appearance: what a part or feature is made of, for the viewer and exports. Never affects geometry.
 // Environment-neutral, shared by validation, the viewer and the exporters.
 
-import type { CadDoc, Issue } from "./schema.ts";
+import type { CadDoc, Issue, Part } from "./schema.ts";
 
 export interface AppearanceSpec {
   preset?: string;
@@ -56,11 +56,16 @@ export function lookOf(a: Appearance | undefined): Look | null {
   return { key: `${color}/${metalness}/${roughness}`, name, color, metalness, roughness };
 }
 
-/** Feature id -> its look: the feature's own appearance, else its part's, else null (viewer default). */
+/** A part's own look: its appearance, else its material when that names a preset. */
+export function partLook(p: Part): Look | null {
+  return lookOf(p.appearance) ?? (p.material && PRESETS[p.material] ? lookOf(p.material) : null);
+}
+
+/** Feature id -> its look: the feature's own appearance, else its part's, else its part's material when that is a preset, else null (viewer default). */
 export function looksByFeature(doc: CadDoc): Map<string, Look | null> {
   const out = new Map<string, Look | null>();
   for (const p of doc.parts ?? []) {
-    const part = lookOf(p.appearance);
+    const part = partLook(p);
     for (const f of p.features ?? []) out.set(f.id, lookOf(f.appearance) ?? part);
   }
   return out;

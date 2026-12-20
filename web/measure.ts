@@ -13,6 +13,13 @@ export function formatLength(mm: number, unit: Unit): string {
   return `${trim(mm, 2)} mm`;
 }
 
+/** Grams in the units' own system: g/kg for mm and m, oz/lb for inches. */
+export function formatMass(g: number, unit: Unit): string {
+  const trim = (x: number, d: number) => String(Number(x.toFixed(d)));
+  if (unit === "in") return g >= 453.592 ? `${trim(g / 453.592, 2)} lb` : `${trim(g / 28.3495, 2)} oz`;
+  return g >= 1000 ? `${trim(g / 1000, 3)} kg` : `${trim(g, g < 10 ? 2 : 1)} g`;
+}
+
 export interface Dim {
   from: THREE.Vector3; // the dimension line
   to: THREE.Vector3;
@@ -55,6 +62,16 @@ export function boxDims(box: THREE.Box3, gap: number, priority = 3): Dim[] {
     });
   }
   return out;
+}
+
+/** A dimension moved with its part (exploded, on the plate): points by the matrix, directions by its rotation. */
+export function transformDim(d: Dim, m: THREE.Matrix4): Dim {
+  const p = (v: THREE.Vector3) => v.clone().applyMatrix4(m);
+  const n = (v: THREE.Vector3) => v.clone().transformDirection(m);
+  return {
+    ...d, from: p(d.from), to: p(d.to), ext: d.ext.map(([a, b]) => [p(a), p(b)]), side: n(d.side),
+    circle: d.circle && { center: p(d.circle.center), normal: n(d.circle.normal), r: d.circle.r },
+  };
 }
 
 /** A unit vector perpendicular to n, as close to a world axis as possible (X, then Y, then Z). */

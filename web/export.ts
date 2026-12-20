@@ -4,9 +4,11 @@ import * as THREE from "three";
 import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
 import type { Look } from "../src/appearance.ts";
 import type { Body } from "./mesh";
+import type { CadDoc } from "../src/schema.ts";
+import { type PlateLayout, plateLayout } from "../src/plate.ts";
 
 export interface ExportFormat {
-  id: "stl" | "3mf" | "step" | "dxf" | "glb" | "obj" | "png";
+  id: "stl" | "3mf" | "step" | "dxf" | "glb" | "obj" | "png" | "plate";
   label: string;
   ext: string;
   note: string;
@@ -20,9 +22,18 @@ export const FORMATS: ExportFormat[] = [
   { id: "obj", label: "OBJ", ext: "obj", note: "Mesh tools · mm" },
   { id: "dxf", label: "DXF", ext: "dxf", note: "Laser, waterjet, router · flat face outline, mm" },
   { id: "png", label: "Render", ext: "png", note: "Photoreal PNG of this view, uncut · path traced" },
+  { id: "plate", label: "Plate 3MF", ext: "plate.3mf", note: "Print bed · on print faces, with copies" },
 ];
 
-export async function exportBodies(fmt: Exclude<ExportFormat["id"], "dxf" | "png">, bodies: Body[], name: string): Promise<Blob> {
+/** What every export writes: the tree and bodies without reference parts (mating bodies are never exported). */
+export function printable(doc: CadDoc, bodies: Body[]): { doc: CadDoc; bodies: Body[] } {
+  const ref = new Set(doc.parts.filter((p) => p.reference).map((p) => p.id));
+  if (!ref.size) return { doc, bodies };
+  return { doc: { ...doc, parts: doc.parts.filter((p) => !ref.has(p.id)) }, bodies: bodies.filter((b) => !ref.has(b.id)) };
+}
+
+/** Looks travel on the bodies (3MF, GLB, OBJ); the plate also needs the tree for print setup. */
+export async function exportBodies(fmt: Exclude<ExportFormat["id"], "dxf" | "png" | "plate">, bodies: Body[], name: string): Promise<Blob> {
   switch (fmt) {
     case "stl": return toStl(bodies);
     case "3mf": return to3mf(bodies);
@@ -30,6 +41,17 @@ export async function exportBodies(fmt: Exclude<ExportFormat["id"], "dxf" | "png
     case "glb": return toGlb(bodies, name);
     case "obj": return toObj(bodies, name);
   }
+}
+
+/**
+ * The print plate as a 3MF: one object per part, one build item per copy, placed by plateLayout()
+ * with the bed's corner at the origin (where slicers put it). `note` says what didn't fit.
+ */
+export function exportPlate(bodies: Body[], doc: CadDoc): { blob: Blob; note?: string; layout: PlateLayout } {
+  const layout = plateLayout(doc, { bodies: bodies.map((b) => b.source) });
+  const blob = to3mf(bodies, layout);
+  const note = layout.overflow.length ? `didn't fit the ${layout.bed[0]}×${layout.bed[1]} mm bed: ${layout.overflow.join(", ")}` : undefined;
+  return { blob, note, layout };
 }
 
 /** Binary STL of the given bodies, in mm. */
@@ -57,23 +79,32 @@ function toStl(bodies: Body[]): Blob {
   return new Blob([buf], { type: "model/stl" });
 }
 
-/** Wavefront OBJ, one object per part, shared vertices, mm. */
+/** Wavefront OBJ, one object per part, shared vertices, mm. Models with looks get vertex colors (v x y z r g b). */
 function toObj(bodies: Body[], name: string): Blob {
   const out: string[] = [`# ${ascii(name)} · Infinite CAD · units mm`];
+  const colored = bodies.some((b) => b.looks.some(Boolean));
   let base = 1;
-  for (const { id, source: m } of bodies) {
+  for (const { id, source: m, looks } of bodies) {
     out.push(`o ${ascii(id) || "part"}`);
     const p = m.positions;
-    for (let i = 0; i < p.length; i += 3) out.push(`v ${num(p[i])} ${num(p[i + 1])} ${num(p[i + 2])}`);
     const ix = m.triVerts;
+    // a shared vertex takes the look of the last triangle that uses it
+    const hexOf: string[] = [];
+    if (colored) for (let t = 0; t < ix.length; t += 3) for (let k = 0; k < 3; k++) hexOf[ix[t + k]] = looks[m.triRef[t / 3]]?.color ?? DEFAULT_COLOR;
+    const rgb = (hex?: string) => hex ? ` ${[1, 3, 5].map((i) => num(parseInt(hex.slice(i, i + 2), 16) / 255)).join(" ")}` : "";
+    for (let i = 0; i < p.length; i += 3) out.push(`v ${num(p[i])} ${num(p[i + 1])} ${num(p[i + 2])}${rgb(hexOf[i / 3])}`);
     for (let t = 0; t < ix.length; t += 3) out.push(`f ${ix[t] + base} ${ix[t + 1] + base} ${ix[t + 2] + base}`);
     base += p.length / 3;
   }
   return new Blob([out.join("\n") + "\n"], { type: "model/obj" });
 }
 
-/** 3MF: one object per part, millimetres, and base materials when the model has appearances. A stored (uncompressed) zip. */
-function to3mf(bodies: Body[]): Blob {
+/**
+ * 3MF: one object per part, millimetres, and base materials when the model has appearances (one
+ * <base> per look, which is what slicers read). A stored (uncompressed) zip. With a plate layout,
+ * one build item per placement, its transform shifted so the bed's corner is the origin.
+ */
+function to3mf(bodies: Body[], plate?: PlateLayout): Blob {
   const objects: string[] = [];
   const items: string[] = [];
   // one <base> per look; the default look only if some faces have none
@@ -84,6 +115,7 @@ function to3mf(bodies: Body[]): Blob {
     return i >= 0 ? i : mats.push(l) - 1;
   };
   const pid = bodies.length + 1;
+  const objectOf = new Map<string, number>();
   bodies.forEach(({ id, source: m, looks }, k) => {
     const p = m.positions, ix = m.triVerts;
     const verts: string[] = [], tris: string[] = [];
@@ -96,8 +128,17 @@ function to3mf(bodies: Body[]): Blob {
     }
     const prop = colored ? ` pid="${pid}" pindex="${first}"` : "";
     objects.push(`<object id="${k + 1}" name="${xml(id)}" type="model"${prop}><mesh><vertices>${verts.join("")}</vertices><triangles>${tris.join("")}</triangles></mesh></object>`);
-    items.push(`<item objectid="${k + 1}"/>`);
+    objectOf.set(id, k + 1);
+    if (!plate) items.push(`<item objectid="${k + 1}"/>`);
   });
+  for (const pl of plate?.placements ?? []) {
+    const o = objectOf.get(pl.part);
+    if (!o) continue;
+    const m = pl.matrix, dx = plate!.bed[0] / 2, dy = plate!.bed[1] / 2;
+    // 3MF matrices are row-vector 3x4: the columns of ours, then the translation.
+    const t = [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10], m[12] + dx, m[13] + dy, m[14]].map(num).join(" ");
+    items.push(`<item objectid="${o}" transform="${t}"/>`);
+  }
   if (colored) {
     const base = mats.map((l) => `<base name="${xml(l?.name ?? "default")}" displaycolor="${(l?.color ?? DEFAULT_COLOR).toUpperCase()}FF"/>`);
     objects.unshift(`<basematerials id="${pid}">${base.join("")}</basematerials>`);

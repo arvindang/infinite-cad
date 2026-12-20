@@ -2,6 +2,8 @@
 // Environment-neutral: no DOM, no node APIs, no WASM.
 
 import { type Appearance, PRESETS, validateAppearance } from "./appearance.ts";
+import { type ParamResolution, resolveParams } from "./params.ts";
+import { validateJoints } from "./joints.ts";
 
 export type Vec2 = [number, number];
 export type Vec3 = [number, number, number];
@@ -9,6 +11,10 @@ export type Op = "union" | "subtract" | "intersect";
 
 export interface CadDoc {
   units?: "mm";
+  /** Named numbers features can use in expressions (see src/params.ts). */
+  params?: Record<string, number | string>;
+  /** Kinematic joints between parts (see src/joints.ts). */
+  joints?: Joint[];
   parts: Part[];
 }
 
@@ -18,7 +24,56 @@ export interface Part {
   /** Default look for the part's faces. */
   appearance?: Appearance;
   features: Feature[];
+  /** A MATERIALS key (pla, petg, aluminum, …) or any slug with an explicit density. */
+  material?: string;
+  /** g/cm³; overrides the material's density. */
+  density?: number;
+  /** How the part sits on the print bed. */
+  print?: PrintSetup;
+  /** Direction the part moves in the exploded view, model axes (normalized when used). */
+  explode?: Vec3;
+  /** A non-printing body (a mating part, a fixture): drawn ghosted, checked for clearance, never exported or put on the plate. */
+  reference?: boolean;
 }
+
+export interface PrintSetup {
+  /** Flat face of this part that goes down on the bed, e.g. "base.bottom". */
+  down: string;
+  /** Copies on the plate (default 1). */
+  qty?: number;
+  /** Degrees about the bed's Z after the face is laid down (default 0). */
+  spin?: number;
+}
+
+export interface Joint {
+  id: string;
+  type: "revolute" | "prismatic";
+  /** The part that moves. */
+  part: string;
+  /** Ref giving the axis: a cylindrical face (axis through its center) or a flat face (its normal through its center). */
+  axis: string;
+  /** Degrees (revolute) or mm (prismatic) from the modelled pose, [min, max]; 0 is the pose in the tree. */
+  range: [number, number];
+  /** Another joint this one is driven by: value = ratio × that joint's value. */
+  follows?: string;
+  ratio?: number;
+}
+
+/** g/cm³. Unknown materials need an explicit density. */
+export const MATERIALS: Record<string, number> = {
+  pla: 1.24, petg: 1.27, abs: 1.04, asa: 1.07, tpu: 1.21, nylon: 1.14, pc: 1.2, resin: 1.15,
+  aluminum: 2.7, steel: 7.85, stainless: 8.0, brass: 8.5, copper: 8.96, titanium: 4.43,
+  acrylic: 1.18, wood: 0.6,
+};
+
+/** Density for a part in g/cm³, or null when it has neither a known material nor a density. */
+export function densityOf(p: Part): number | null {
+  if (typeof p.density === "number") return p.density;
+  return p.material != null ? MATERIALS[p.material] ?? null : null;
+}
+
+/** Fields `edit_features` `update` may set on a part. */
+export const PART_FIELDS = ["name", "appearance", "material", "density", "print", "explode", "reference"] as const;
 
 export interface Pattern {
   linear?: { count: number; step: Vec3 };
@@ -65,7 +120,7 @@ export function emptyDoc(): CadDoc {
   return { units: "mm", parts: [] };
 }
 
-/** The tree format in brief, for the MCP CONTRACT and create_model. Keep it under ~1.5 KB. */
+/** The tree format in brief, for the MCP CONTRACT and create_model. Keep it under ~3 KB. */
 export function schemaDoc(): string {
   return `Tree: {"units":"mm","parts":[{"id","name"?,"features":[...]}]}. Each part is one solid. Ids: lowercase slugs, unique in the file.
 Features build in order. The first starts the part; later ones apply "op": "union" (default), "subtract" or "intersect" ("hole" always subtracts).
@@ -80,6 +135,9 @@ Types and face roles:
 Placement: +Z up, mm. A primitive's origin is the center of its bottom face (sphere: center); center:true centers it on Z. position:[x,y,z], rotation:[x,y,z] degrees.
 "at":"<feature>.<role>" puts position/rotation/pattern in that flat face's frame: origin at the face center, +Z out of the solid (into the void for a cut), X along the target feature's X for top/bottom. Only earlier features in the same part.
 pattern (one of): {linear:{count, step:[x,y,z]}}, {grid:{count:[nx,ny], step:[dx,dy]}}, {circular:{count, angle?, center?:[x,y]}}. Instance n (from 1) is <id>:<n>.
+Part fields (all optional): material (${Object.keys(MATERIALS).join(" ")}, or any slug with density g/cm³; sets mass, and the look if no appearance names one); print {down:"<flat face of this part>", qty?, spin?}; explode [x,y,z] direction; reference:true for a non-printing mating body (ghosted, clearance-checked, never exported).
+params {"wall":3,"lip":"wall*2"}: numbers in features may be expressions over params ("wall*2+1"; min max round floor ceil abs sqrt pi; names a-z0-9_). Edit: {"op":"params","set":{"wall":4}}.
+joints [{"id","type":"revolute"|"prismatic","part":<the part that moves>,"axis":"<round face: its axis | flat face: its normal>","range":[min,max] (deg or mm from the pose as written),"follows"?:<earlier joint>,"ratio"?}]: one joint per part; each range is swept for collisions. Edit: {"op":"add_joint","joint":{…}}; update/remove/rename by id.
 Refs: part | feature | feature.role | feature:n.role, e.g. base.top, mount-holes:2.wall.
 appearance? (part or feature; a feature's wins on its faces, cuts too): ${Object.keys(PRESETS).join("|")} or {preset?, color?:"#rrggbb", metalness?, roughness?: 0-1}. Looks only.`;
 }
@@ -178,7 +236,7 @@ export interface Issue {
   code:
     | "bad_doc" | "bad_id" | "duplicate_id" | "unknown_type" | "bad_param" | "bad_ref"
     | "unknown_ref" | "forward_ref" | "unknown_role" | "not_planar" | "ambiguous_ref"
-    | "bad_op" | "too_big" | "empty_result" | "kernel_error";
+    | "bad_op" | "too_big" | "empty_result" | "kernel_error" | "bad_expr";
   message: string;
 }
 
@@ -210,8 +268,22 @@ export function indexDoc(doc: CadDoc): Map<string, FeatureIndex> {
 /**
  * Structural checks before any geometry runs. Refs must point to earlier features, which makes
  * cycles impossible by construction (the tree is an ordered list, like a CAD history).
+ * Params and expressions are resolved first; the concrete tree is what gets checked.
  */
 export function validate(doc: CadDoc): Issue[] {
+  return checkDoc(doc).issues;
+}
+
+/** validate() plus the param resolution it ran (build() uses both). */
+export function checkDoc(doc: CadDoc): { issues: Issue[]; params: ParamResolution } {
+  const params = resolveParams(doc);
+  if (params.doc === doc) return { issues: validateConcrete(doc), params };
+  // A field whose expression failed still holds its string: drop the concrete checks that repeat it.
+  const covered = (path: string) => params.issues.some((p) => p.path === path || p.path.startsWith(path + ".") || p.path.startsWith(path + "["));
+  return { issues: [...params.issues, ...validateConcrete(params.doc).filter((i) => !covered(i.path))], params };
+}
+
+function validateConcrete(doc: CadDoc): Issue[] {
   const issues: Issue[] = [];
   const add = (path: string, code: Issue["code"], message: string) => issues.push({ path, code, message });
   if (!doc || !Array.isArray(doc.parts)) {
@@ -330,7 +402,9 @@ export function validate(doc: CadDoc): Issue[] {
       if (f.at != null) validateAt(f, fp, label, part.id, built, add);
       if (!built.has(f.id)) built.set(f.id, { f, partId: part.id });
     });
+    validatePartFields(part, pp, built, add);
   });
+  validateJoints(doc, add, claim, built);
   // Pattern ids live in the same namespace; also check that edge names don't matter globally (they're per feature).
   if (featureCount > LIMITS.features) add("parts", "too_big", `at most ${LIMITS.features} features per file`);
   if (total > LIMITS.totalInstances) add("parts", "too_big", `at most ${LIMITS.totalInstances} feature instances per file (patterns included)`);
@@ -383,6 +457,33 @@ function validateAt(
   const n = instanceCount(target.f.pattern);
   if (n > 1 && r.instance == null) add(`${fp}.at`, "ambiguous_ref", `${label}: "${r.id}" has ${n} instances; use "${r.id}:1.${r.role}" … "${r.id}:${n}.${r.role}"`);
   if (r.instance != null && r.instance > n) add(`${fp}.at`, "unknown_ref", `${label}: "${r.id}" has ${n} instance(s), not ${r.instance}`);
+}
+
+function validatePartFields(part: Part, pp: string, built: Map<string, { f: Feature; partId: string }>, add: (path: string, code: Issue["code"], message: string) => void) {
+  const label = `part "${part.id}"`;
+  if (part.density != null && (!isNum(part.density) || part.density <= 0 || part.density > 25)) add(`${pp}.density`, "bad_param", `${label}: density must be g/cm³ in (0, 25]`);
+  if (part.material != null) {
+    if (typeof part.material !== "string" || !ID_RE.test(part.material)) add(`${pp}.material`, "bad_param", `${label}: material must be a lowercase slug`);
+    else if (!(part.material in MATERIALS) && part.density == null) add(`${pp}.material`, "bad_param", `${label}: unknown material "${part.material}"; use one of ${Object.keys(MATERIALS).join(", ")} or give density (g/cm³)`);
+  }
+  if (part.reference != null && typeof part.reference !== "boolean") add(`${pp}.reference`, "bad_param", `${label}: reference must be true or false`);
+  if (part.explode != null && (!isVec(part.explode, 3) || part.explode.every((v) => v === 0))) add(`${pp}.explode`, "bad_param", `${label}: explode must be a non-zero [x, y, z] direction`);
+  const pr = part.print;
+  if (pr != null) {
+    if (part.reference) add(`${pp}.print`, "bad_param", `${label}: a reference part isn't printed; drop print or reference`);
+    if (!pr || typeof pr !== "object" || typeof pr.down !== "string") { add(`${pp}.print`, "bad_param", `${label}: print must be {down: "<flat face of this part>", qty?, spin?}`); return; }
+    if (pr.qty != null && (!Number.isInteger(pr.qty) || pr.qty < 1 || pr.qty > 64)) add(`${pp}.print.qty`, "bad_param", `${label}: print.qty must be an integer from 1 to 64`);
+    if (pr.spin != null && !isNum(pr.spin)) add(`${pp}.print.spin`, "bad_param", `${label}: print.spin must be degrees`);
+    const r = parseRef(pr.down);
+    const target = r ? built.get(r.id) : undefined;
+    if (!r || !r.role) add(`${pp}.print.down`, "bad_ref", `${label}: print.down "${pr.down}" must be a face, e.g. "${part.features?.[0]?.id ?? "base"}.bottom"`);
+    else if (!target || target.partId !== part.id) add(`${pp}.print.down`, "unknown_ref", `${label}: print.down "${pr.down}": no feature "${r.id}" in this part`);
+    else if (!planarRoles(target.f).includes(r.role)) add(`${pp}.print.down`, "not_planar", `${label}: print.down "${pr.down}" is not a flat face; use one of: ${planarRoles(target.f).join(", ") || "(none)"}`);
+    else {
+      const n = instanceCount(target.f.pattern);
+      if (r.instance != null && r.instance > n) add(`${pp}.print.down`, "unknown_ref", `${label}: "${r.id}" has ${n} instance(s), not ${r.instance}`);
+    }
+  }
 }
 
 // ---------- profiles with arcs ----------

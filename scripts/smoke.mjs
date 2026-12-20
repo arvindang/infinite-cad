@@ -1,7 +1,8 @@
 // End-to-end check through a real MCP client: node scripts/smoke.mjs [baseUrl]
 // Plays the agent: creates a model, claims and writes it, follows links to faces and
 // features, makes scoped edits, renames and removes features, and checks locks,
-// version conflicts, history (diffs, restores), comments, notes, the REST API, the WebSocket and the trash.
+// version conflicts, history (diffs, restores), comments, notes, the REST API, the WebSocket, the trash,
+// and assemblies (interference, gaps between parts, reference parts, joints and their motion).
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
@@ -357,7 +358,47 @@ const apTree = (await call("get_model", { link })).tree.parts[0];
 ok(apTree.appearance === "anodized-aluminum" && apTree.features[1].appearance.preset === "brass", "appearances read back");
 const badLook = await call("edit_features", { link, ops: [{ op: "update", id: lookFeature, set: { appearance: { preset: "unobtanium", color: "red" } } }] }, true);
 ok(badLook.includes('unknown appearance preset "unobtanium"') && badLook.includes("stainless-steel") && badLook.includes("#rrggbb"), "a bad appearance is rejected with the presets listed");
-ok((await call("edit_features", { link, ops: [{ op: "update", id: look.id, set: { features: [] } }] }, true)).includes("only change name and appearance"), "a part update can't touch its features");
+ok((await call("edit_features", { link, ops: [{ op: "update", id: look.id, set: { features: [] } }] }, true)).includes("not features"), "a part update can't touch its features");
+
+// 13c. params: one value drives several features
+{
+  const pm = await call("create_model", {
+    name: "Params tray",
+    tree: {
+      units: "mm",
+      params: { wall: 3, lip: "wall * 2", n: 3 },
+      parts: [{ id: "tray", features: [
+        { id: "floor", type: "box", size: [60, 40, "wall"] },
+        { id: "rim", type: "box", size: [60, 40, "lip"], at: "floor.top" },
+        { id: "pegs", type: "cylinder", diameter: "wall + 1", height: 4, at: "rim.top", position: [-20, 0, 0], pattern: { linear: { count: "n", step: [20, 0, 0] } } },
+        { id: "tab", type: "box", size: [10, 10, 2], position: [40, 0, 0] },
+      ] }],
+    },
+  });
+  const plink = pm.model_link;
+  ok(pm.version === 1 && pm.warnings === "none" && pm.parts[0].size[2] === 13, "a model with params builds from the concrete values");
+  const g = await call("get_model", { link: plink });
+  ok(g.params?.wall?.value === 3 && g.params.lip.value === 6 && g.params.lip.expr === "wall * 2" && g.params.wall.used_by.join() === "floor,rim,pegs", "get_model lists params, values and the features they drive");
+  ok(g.tree.parts[0].features[0].size[2] === "wall" && g.features.find((f) => f.id === "pegs").instances === 3, "the stored tree keeps expressions; the index counts resolved instances");
+  const rp = await call("resolve", { link: `${plink}#rim.top,pegs:2` });
+  ok(rp.refs[0].params?.["size[2]"]?.expr === "lip" && rp.refs[0].params["size[2]"].value === 6 && rp.refs[0].source.size[2] === "lip", "resolve says which param drives a face");
+  ok(rp.refs[1].status === "ok" && rp.refs[1].params?.diameter?.value === 4, "resolve on a pattern instance whose count is a param");
+  const pe = await call("edit_features", { link: plink, ops: [{ op: "params", set: { wall: 4 } }], base_version: 1, summary: "Thicker wall" });
+  ok(pe.saved.version === 2 && pe.saved.changed?.slice().sort().join() === "floor,pegs,rim" && pe.saved.params_changed?.join() === "wall", "a params op changes every feature it drives, and only those");
+  ok(pe.parts[0].size[2] === 4 + 8 + 4, "and the geometry follows");
+  const pr2 = await call("resolve", { link: `${base}/m/${plink.split("/").pop()}?v=1#tab,floor` });
+  ok(pr2.refs[0].changed_since_seen === false && pr2.refs[1].changed_since_seen === true, "changed_since_seen follows resolved values");
+  const del = await call("edit_features", { link: plink, ops: [{ op: "params", set: { n: null } }] }, true);
+  ok(del.includes('can\'t delete param "n"') && del.includes('"pegs"'), "deleting a param that's still used is rejected, naming its users");
+  const typo = await call("edit_features", { link: plink, ops: [{ op: "update", id: "tab", set: { size: [10, "wal", 2] } }] }, true);
+  ok(typo.includes('unknown param "wal" (did you mean "wall"?)'), "a typo in an expression gets a did-you-mean");
+  const add = await call("edit_features", { link: plink, ops: [{ op: "params", set: { spare: 1 } }] });
+  ok(add.saved.version === 3 && !add.saved.changed && add.saved.params_changed?.join() === "spare", "adding an unused param still saves a version");
+  const pd = await (await rest(`/api/models/${plink.split("/").pop()}/diff?from=1&to=2`)).json();
+  const pitem = pd.changes.find((c) => c.kind === "params");
+  ok(pitem?.props[0]?.path === "wall" && pd.changes.find((c) => c.id === "floor")?.props[0]?.expr === "wall", "the history diff shows the param and the values it moved");
+  ok((await rest(`/api/models/${plink.split("/").pop()}`, "DELETE")).ok, "params model cleaned up");
+}
 
 // 14. trash
 ok((await rest(`/api/models/${id}`, "DELETE")).ok && (await rest(`/api/models/${id}`)).status === 410, "a deleted model reads as gone (410)");
@@ -371,6 +412,108 @@ const nobody = "zzzzzzzzzzzzzz";
 ok((await call("get_model", { link: `${base}/m/${nobody}` }, true)).startsWith("Model not found"), "an unknown model is not found");
 ok((await rest(`/api/models/${nobody}/comments`)).status === 404 && (await rest(`/api/models/${nobody}/notes`)).status === 404, "comments and notes of an unknown model are 404");
 ok((await rest(`/api/models/${nobody}`)).status === 404, "and looking it up created nothing");
+
+// 15. appearance, material and print setup
+const printed = (await call("create_model", { name: "Smoke print plate" })).model_link;
+const plateTree = {
+  units: "mm",
+  parts: [
+    {
+      id: "bracket", appearance: { preset: "plastic", color: "#3e7bfa" }, material: "petg", print: { down: "wall.back" },
+      features: [{ id: "floor", type: "box", size: [60, 40, 4] }, { id: "wall", type: "box", size: [60, 4, 30], position: [0, 18, 4] }],
+    },
+    { id: "pin", material: "steel", print: { down: "pin-body.bottom", qty: 3 }, features: [{ id: "pin-body", type: "cylinder", diameter: 10, height: 20 }] },
+    {
+      id: "tee", material: "special", density: 2, print: { down: "stem.bottom", spin: 90 },
+      features: [{ id: "stem", type: "box", size: [10, 10, 20], position: [100, 0, 0] }, { id: "cap", type: "box", size: [40, 10, 4], at: "stem.top" }],
+    },
+    { id: "spacer", features: [{ id: "ring", type: "cylinder", diameter: 12, height: 3, position: [0, -60, 0] }] },
+  ],
+};
+const pw = await call("write_model", { link: printed, tree: plateTree, summary: "Parts with looks, materials and print faces" });
+const ps = Object.fromEntries(pw.parts.map((p) => [p.id, p]));
+ok(ps.bracket.material === "petg" && Math.abs(ps.bracket.mass_g - (ps.bracket.volume_mm3 * 1.27) / 1000) < 0.01, `mass from material: bracket ${ps.bracket.mass_g} g of PETG`);
+ok(Math.abs(ps.tee.mass_g - (ps.tee.volume_mm3 * 2) / 1000) < 0.01 && ps.spacer.mass_g === undefined, "an explicit density gives mass; no material, no mass");
+ok([...ps.bracket.print.size].sort((a, b) => a - b).join() === "34,40,60" && ps.bracket.print.size[2] === 40 && ps.bracket.print.fits, `the bracket lies on its back: ${ps.bracket.print.size.join(" × ")} mm`);
+ok(ps.bracket.print.overhang_area_mm2 === 0 && Math.abs(ps.tee.print.overhang_area_mm2 - 300) < 1, `overhangs: none on the bracket, ${ps.tee.print.overhang_area_mm2} mm² under the tee's cap`);
+ok(ps.tee.print.size[0] === 10 && ps.tee.print.size[1] === 40, "print.spin turns the footprint");
+ok(pw.warnings.some((w) => w.startsWith("spacer:") && w.includes("no print face")) && !pw.warnings.some((w) => w.startsWith("pin:")), "a printable part without a print face is warned about once another has one");
+const recolor = await call("edit_features", { link: printed, ops: [{ op: "update", id: "spacer", set: { appearance: { color: "#ff6600" }, material: "tpu" } }] });
+ok(recolor.saved.changed.join() === "spacer" && recolor.parts.find((p) => p.id === "spacer").mass_g > 0, "update on a part sets its appearance and material");
+ok((await (await rest(`/api/models/${printed.split("/").pop()}`)).json()).tree.parts.find((p) => p.id === "spacer").appearance?.color === "#ff6600", "the appearance is in the tree");
+const badDown = await call("edit_features", { link: printed, ops: [{ op: "update", id: "pin", set: { print: { down: "pin-body.side" } } }] }, true);
+ok(badDown.includes("is not a flat face"), "a curved print.down is rejected");
+ok((await call("edit_features", { link: printed, ops: [{ op: "update", id: "pin", set: { print: { down: "floor.bottom" } } }] }, true)).includes('no feature "floor" in this part'), "a print.down on another part is rejected");
+ok((await call("edit_features", { link: printed, ops: [{ op: "update", id: "pin", set: { color: "#0000ff" } }] }, true)).includes("not color"), "a part has no color field (appearance carries it)");
+await rest(`/api/models/${printed.split("/").pop()}`, "DELETE");
+
+// 16. assemblies: interference between parts, clearance, reference parts
+const asm = await call("create_model", { name: "Enclosure", tree: { units: "mm", parts: [
+  { id: "case", features: [{ id: "case-shell", type: "box", size: [40, 40, 10] }] },
+  { id: "cover", features: [{ id: "cover-plate", type: "box", size: [30, 30, 4], position: [0, 0, 9] }] },
+  { id: "board", reference: true, features: [{ id: "board-pcb", type: "box", size: [20, 20, 2], position: [0, 0, -5] }] },
+] } });
+const asmLink = asm.model_link;
+ok(asm.interference?.length === 1 && asm.interference[0].parts.join() === "case,cover" && Math.abs(asm.interference[0].volume_mm3 - 900) < 0.01, "overlapping parts report interference with the overlap volume");
+ok(asm.interference[0].refs.includes("case-shell.top") && asm.interference[0].refs.includes("cover-plate.bottom") && asm.interference[0].bbox, "and the faces involved and the overlap's box");
+ok(asm.warnings.some((w) => w.startsWith('parts "case" and "cover" overlap 900 mm³ (') && w.includes("cover-plate.bottom")), "with one warning per clash");
+ok(!asm.interference.some((c) => c.parts.includes("board")), "a reference part is accepted and checked (clear of the case here)");
+const asmRead = await call("get_model", { link: asmLink });
+ok(asmRead.interference?.[0]?.volume_mm3 === asm.interference[0].volume_mm3 && asmRead.tree.parts[2].reference === true, "get_model reports interference too, and keeps reference: true");
+const apart = await call("edit_features", { link: asmLink, ops: [{ op: "update", id: "cover-plate", set: { position: [0, 0, 12] } }], base_version: asm.version, summary: "Lift the cover" });
+ok(!apart.interference && !apart.warnings.some?.((w) => w.includes("overlap")), "moving the parts apart clears it");
+const gap = await call("resolve", { link: `${asmLink}#case-shell.top,cover-plate.bottom,board` });
+const g1 = gap.gap_mm?.find((g) => g.between.join() === "case-shell.top,cover-plate.bottom");
+const g2 = gap.gap_mm?.find((g) => g.between.join() === "case-shell.top,board");
+ok(g1 && Math.abs(g1.mm - 2) < 0.01, `resolve on refs in two parts gives the gap between them (${g1?.mm} mm)`);
+ok(g2 && Math.abs(g2.mm - 13) < 0.01 && gap.gap_mm.length === 3, `face to whole part too (${g2?.mm} mm), one per pair in different parts`);
+ok(!(await call("resolve", { link: `${asmLink}#case-shell.top,case-shell.bottom` })).gap_mm, "refs in the same part get no gap");
+const badRef = await call("write_model", { link: asmLink, tree: { units: "mm", parts: [
+  { id: "case", features: [{ id: "case-shell", type: "box", size: [40, 40, 10] }] },
+  { id: "board", reference: true, print: { down: "board-pcb.bottom" }, features: [{ id: "board-pcb", type: "box", size: [20, 20, 2] }] },
+] }, base_version: apart.saved.version }, true);
+ok(/reference part isn't printed/.test(badRef), "a reference part can't have print");
+
+// 17. motion: joints swept through their range
+const hingeTree = (range) => ({ units: "mm", parts: [
+  { id: "base", features: [
+    { id: "base-body", type: "box", size: [60, 40, 20] },
+    { id: "wall", type: "box", size: [60, 4, 60], position: [0, 22, 0] },
+    { id: "hinge-pin", type: "cylinder", diameter: 2, height: 4, rotation: [0, -90, 0], position: [36, 18, 24] },
+  ] },
+  { id: "lid", features: [{ id: "lid-body", type: "box", size: [60, 40, 3], position: [0, -2, 20] }] },
+  { id: "flap", features: [{ id: "flap-body", type: "box", size: [10, 4, 10], position: [0, -40, 0] }] },
+], joints: [
+  { id: "lid-hinge", type: "revolute", part: "lid", axis: "hinge-pin.side", range },
+  { id: "flap-hinge", type: "revolute", part: "flap", axis: "base-body.front", range: [-30, 30], follows: "lid-hinge", ratio: 0.2 },
+] });
+const box = await call("create_model", { name: "Hinged box", tree: hingeTree([0, 150]) });
+const boxLink = box.model_link;
+const lidM = box.motion?.find((m) => m.joint === "lid-hinge");
+ok(lidM && lidM.collides_at > 90 && lidM.collides_at < 150 && lidM.with?.join() === "lid,base" && lidM.refs?.[0]?.startsWith("lid-body"), `motion reports where the lid hits the wall (${lidM?.collides_at}°)`);
+ok(box.warnings.some((w) => /^joint "lid-hinge": lid hits base at [\d.]+° \(/.test(w)), "with a warning per colliding joint");
+ok(lidM.followers?.join() === "flap-hinge" && box.motion.length === 1, "followers ride with their driver, one sweep per driver");
+const boxRead = await call("get_model", { link: boxLink });
+ok(boxRead.motion?.[0]?.collides_at === lidM.collides_at && boxRead.tree.joints.length === 2, "get_model reports motion and keeps the joints");
+const fixed = await call("edit_features", { link: boxLink, ops: [{ op: "update", id: "lid-hinge", set: { range: [0, 90] } }], base_version: box.version, summary: "Stop the lid at 90°" });
+ok(fixed.motion?.[0]?.free === true && !fixed.warnings.some?.((w) => w.startsWith("joint ")), "a range that stays clear reports free and no warning");
+ok(fixed.saved.changed?.includes("lid-hinge") && fixed.touched?.some((t) => t.ref === "lid-hinge" && t.kind === "joint"), "the joint is reported as changed, with its facts");
+const jr = await call("resolve", { link: `${boxLink}#lid-hinge` });
+const j0 = jr.refs[0];
+ok(j0.status === "ok" && j0.kind === "joint" && j0.axis.direction.join() === "-1,0,0" && j0.axis.origin[2] === 24 && j0.motion?.free === true && jr.edit_scope.includes("lid-hinge"), "resolve on a joint link gives its world axis and sweep");
+ok((await call("resolve", { link: `${boxLink}#lid-hinge.side` })).refs[0].status === "unknown_role", "a joint has no faces");
+const rnj = await call("edit_features", { link: boxLink, ops: [{ op: "rename", id: "lid-hinge", to: "lid-pivot" }], base_version: fixed.saved.version });
+const afterRn = await call("get_model", { link: boxLink });
+ok(rnj.saved.renamed?.["lid-hinge"] === "lid-pivot" && afterRn.tree.joints[1].follows === "lid-pivot", "renaming a joint keeps follows pointing at it");
+const oldJ = await call("resolve", { link: `${boxLink}#lid-hinge` });
+ok(oldJ.refs[0].status === "renamed" && oldJ.refs[0].now === "lid-pivot" && oldJ.refs[0].kind === "joint", "and old joint links follow the rename");
+const badJ = await call("edit_features", { link: boxLink, ops: [{ op: "add_joint", joint: { id: "spin", type: "revolute", part: "lid", axis: "lid-body.top", range: [0, 10] } }] }, true);
+ok(/already moved by joint "lid-pivot"/.test(badJ), "a part moved by two joints is rejected");
+const addJ = await call("edit_features", { link: boxLink, ops: [{ op: "remove", id: "flap-hinge" }, { op: "add_joint", joint: { id: "flap-slide", type: "prismatic", part: "flap", axis: "flap-body.front", range: [0, 10] } }], base_version: rnj.saved.version });
+ok(addJ.saved.removed?.includes("flap-hinge") && addJ.motion?.some((m) => m.joint === "flap-slide" && m.free), "add_joint and remove on joints");
+const hist = await (await rest(`/api/models/${boxLink.split("/").pop()}/diff?from=${box.version}&to=${addJ.saved.version}`)).json();
+ok(hist.changes?.some((c) => c.kind === "joint" && c.id === "lid-pivot" && c.was === "lid-hinge"), "history diffs list joints (kind joint), renames followed");
+await rest(`/api/models/${boxLink.split("/").pop()}`, "DELETE");
 
 ws.close();
 await client.close();

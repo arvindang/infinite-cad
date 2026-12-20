@@ -154,7 +154,8 @@ export function initHistory(host: ViewerHost) {
     const path = `<code>${escapeHtml(`${c.id}.${p.path}`)}</code>`;
     if (!("from" in p) || p.from === undefined) return `<li class="d-add">${path} <span class="sign">+</span> ${escapeHtml(fmt(p.to))}</li>`;
     if (!("to" in p) || p.to === undefined) return `<li class="d-rm">${path} <span class="sign">−</span> <s>${escapeHtml(fmt(p.from))}</s></li>`;
-    return `<li class="d-chg">${path} <span class="from">${escapeHtml(fmt(p.from))}</span> → <span class="to">${escapeHtml(fmt(p.to))}</span></li>`;
+    const via = p.expr ? ` <span class="muted" title="Same expression; a param it uses changed">= ${escapeHtml(p.expr)}</span>` : "";
+    return `<li class="d-chg">${path} <span class="from">${escapeHtml(fmt(p.from))}</span> → <span class="to">${escapeHtml(fmt(p.to))}</span>${via}</li>`;
   }
   function diffHtml(info: VersionInfo): string {
     const v = info.version;
@@ -168,11 +169,11 @@ export function initHistory(host: ViewerHost) {
     if (!d.changes.length && !d.reordered.length) return `<p class="muted">No changes to the tree.</p>`;
     const lines: string[] = [];
     for (const c of d.changes) {
-      const type = c.kind === "part" ? "part" : ((c.value as { type?: string } | undefined)?.type ?? "feature");
-      if (c.change === "added") lines.push(`<li class="d-add"><span class="sign">+</span> ${keyBtn(c.id)} <span class="muted">${escapeHtml(type)}</span></li>`);
+      const type = c.kind === "part" ? "part" : c.kind === "joint" ? "joint" : ((c.value as { type?: string } | undefined)?.type ?? "feature");
+      if (c.change === "added") lines.push(`<li class="d-add"><span class="sign">+</span> ${c.kind === "joint" ? `<code>${escapeHtml(c.id)}</code>` : keyBtn(c.id)} <span class="muted">${escapeHtml(type)}</span></li>`);
       else if (c.change === "removed") lines.push(`<li class="d-rm"><span class="sign">−</span> <code>${escapeHtml(c.id)}</code> <span class="muted">${escapeHtml(type)}</span></li>`);
       else {
-        if (c.change === "renamed") lines.push(`<li class="d-ren"><code>${escapeHtml(c.was!)}</code> → ${keyBtn(c.id)}</li>`);
+        if (c.change === "renamed") lines.push(`<li class="d-ren"><code>${escapeHtml(c.was!)}</code> → ${c.kind === "joint" ? `<code>${escapeHtml(c.id)}</code>` : keyBtn(c.id)}</li>`);
         lines.push(...c.props.map((p) => propLine(c, p)));
       }
     }
@@ -183,6 +184,7 @@ export function initHistory(host: ViewerHost) {
     const d = info.detail;
     const all: [string, string][] = d
       ? [...d.added.map((id) => [id, "added"] as [string, string]), ...d.changed.map((id) => [id, "changed"] as [string, string]), ...d.removed.map((id) => [id, "removed"] as [string, string]),
+         ...(d.params ?? []).map((n) => [`params.${n}`, "changed"] as [string, string]),
          ...Object.entries(d.renames).filter(([, to]) => !d.changed.includes(to) && !d.added.includes(to)).map(([, to]) => [to, "changed"] as [string, string])]
       : info.changed.map((id) => [id, ""] as [string, string]);
     if (!all.length) return "";

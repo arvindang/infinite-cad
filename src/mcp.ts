@@ -6,10 +6,13 @@ import { links, newModelId, parseLink } from "./ids.ts";
 import { clientFromUserAgent, countryOf, track } from "./analytics.ts";
 import { type Alias, type CommentAuthor, type CommitResult, ToolError, checkTree } from "./model-file.ts";
 import type { FactsSnapshot, ModelNotes, Thread, VersionDiff } from "./collab.ts";
-import { type CadDoc, type Vec3, defaultOp, instanceCount, parseRef, formatRef, rolesOf, schemaDoc } from "./schema.ts";
-import { type EditOp, allIds, didYouMean, findFeature, refProblem } from "./tree.ts";
+import { type CadDoc, type Vec3, defaultOp, densityOf, instanceCount, parseRef, formatRef, rolesOf, schemaDoc } from "./schema.ts";
+import { type EditOp, allIds, didYouMean, findFeature, findJoint, refProblem } from "./tree.ts";
 import { compareFacts, dependencies, resolve as resolveRef } from "./facts.ts";
-import { type Built, buildFor, buildWarnings, factsFor, snapshotOf } from "./built.ts";
+import { paramsOf, resolvedDoc } from "./params.ts";
+import { type Built, buildFor, buildWarnings, clashesOf, factsFor, gapsFor, interferenceOut, motionOf, motionOut, snapshotOf } from "./built.ts";
+import { type JointMotion, jointFacts } from "./joints.ts";
+import { printFacts, printWarnings } from "./plate.ts";
 
 /**
  * The whole contract is structural. It says how models, ids and links work,
@@ -23,9 +26,10 @@ The contract (structural only, the design itself is yours):
 3. Ids are stable. Never renumber or rename to tidy up. When you rewrite the whole tree, keep the id of every part and feature that is still the same thing. Rename only when a feature's meaning changes, with edit_features op "rename" (or renames on write_model): old links then follow it. Don't give a removed id to something new.
 4. A link like <origin>/m/<model>#base.top,mount-holes:2 points at things: base.top is one face of the feature base (<feature>.<role>), mount-holes:2 is the second instance of a patterned feature, a bare id is a whole feature or part. Refs are comma-separated. ?v=<n> is the version the person was looking at. A link with ?c=<id> points at a comment thread.
 5. When a message has a link with #refs, call resolve on it before changing anything. It says what each ref is: the feature's JSON, measured geometry facts, what it depends on and what depends on it, and whether it changed since the person looked.
-6. Edit only what's linked. Change the referenced features with edit_features, plus features that depend on them only when the change requires it, and leave everything else as it is. write_model replaces the whole tree: use it for a new model or when the person asks for a broad change.
+6. When one value drives several features (a wall thickness, a bolt size, a clearance), declare it once in "params" and use its name in those fields, so changing it is one edit that keeps them consistent; resolve says which params drive a feature or face.
+7. Edit only what's linked. Change the referenced features with edit_features, plus features that depend on them only when the change requires it, and leave everything else as it is. write_model replaces the whole tree: use it for a new model or when the person asks for a broad change.
 
-Workflow: get_model first. To change a model: start_edit (claims it for 10 minutes; the viewer shows your task and highlights the refs you name) → edit_features or write_model with the lock and the base_version it returned. Pass the lock to every call while you hold the claim, and release_edit if you stop without saving. A write is rejected if the tree is invalid (the error lists every problem) or someone saved after your base_version; nothing is applied in either case. Geometry warnings (a cut that empties a part, a feature the kernel couldn't build) come back with each save: fix the ones you didn't intend.
+Workflow: get_model first. To change a model: start_edit (claims it for 10 minutes; the viewer shows your task and highlights the refs you name) → edit_features or write_model with the lock and the base_version it returned. Pass the lock to every call while you hold the claim, and release_edit if you stop without saving. A write is rejected if the tree is invalid (the error lists every problem) or someone saved after your base_version; nothing is applied in either case. Geometry warnings (a cut that empties a part, a feature the kernel couldn't build) come back with each save: fix the ones you didn't intend. Parts that overlap come back as interference (the two parts, overlap volume and the faces involved) on every save and in get_model, reference:true parts (mating bodies, never exported) included; resolve on refs in two different parts adds the gap_mm between them. Joints ("joints" in the tree: one part turning about or sliding along an axis face) are swept through their range on every save and in get_model: motion says where a moving part first hits another.
 
 Comments: people pin comment threads to parts, features or faces, or to the whole model, in the viewer. get_model lists the open ones. Call resolve on a comment link (…?c=<id>): it returns the thread, what it's pinned to now (renames are followed), and the pinned ref's measured facts when the comment was made and now. When you've addressed one, reply with what you changed and resolve it with comment; if it needs the person's call, reply and leave it open. A write that removes something with an open comment warns you.
 
@@ -100,12 +104,15 @@ const partStats = (doc: CadDoc, b: Built | null) =>
             ...(s.components > 1 ? { components: s.components } : {}),
           }
         : {}),
+      ...(p.material ? { material: p.material } : {}),
+      ...(s && densityOf(p) != null ? { mass_g: round((s.volume * densityOf(p)!) / 1000) } : {}),
+      ...(s && p.print && b ? { print: printFacts(p, b.res) } : {}),
     };
   });
 
-/** The feature index get_model returns, for scoping edits. */
+/** The feature index get_model returns, for scoping edits. Counts come from the concrete tree (params resolved). */
 const featureIndex = (doc: CadDoc, b: Built | null) =>
-  doc.parts.flatMap((p) =>
+  resolvedDoc(doc).parts.flatMap((p) =>
     p.features.map((f, i) => {
       const { dependsOn, dependents } = dependencies(doc, f.id);
       const err = b?.res.features[f.id]?.error;
@@ -124,10 +131,27 @@ const featureIndex = (doc: CadDoc, b: Built | null) =>
     }),
   );
 
-/** A short line per changed feature or part after a write: did the change land where intended? */
-function touched(doc: CadDoc, b: Built | null, ids: string[]) {
+/** get_model's params block: each param's value, its expression, and the features it drives (directly or through other params). */
+function paramsOut(doc: CadDoc) {
+  const decl = doc.params;
+  if (!decl || typeof decl !== "object" || !Object.keys(decl).length) return {};
+  const r = paramsOf(doc);
+  return {
+    params: Object.fromEntries(Object.entries(decl).map(([name, v]) => [
+      name,
+      { value: name in r.values ? round(r.values[name]) : null, ...(typeof v === "string" ? { expr: v } : {}), used_by: r.uses[name] ?? [] },
+    ])),
+  };
+}
+
+/** A short line per changed feature, part or joint after a write: did the change land where intended? */
+function touched(doc: CadDoc, b: Built | null, ids: string[], motion: JointMotion[] = []) {
   if (!b) return undefined;
   return ids.slice(0, 20).map((id) => {
+    if (findJoint(doc, id)) {
+      const { source: _s, ...j } = jointFacts(doc, b.res, motion, id)!;
+      return { ref: id, ...j };
+    }
     const r = resolveRef(doc, b.res, b.facts, id) as Record<string, any>;
     if (r.kind === "part") return { ref: id, kind: "part", volume_mm3: r.volume, size: r.size, through_holes: r.genus };
     if (r.kind !== "feature") return { ref: id, kind: r.kind, message: r.message };
@@ -181,11 +205,13 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
   const saved = async (modelId: string, res: unknown, ev: ToolEvent, extra: Record<string, unknown> = {}) => {
     const r = res as CommitResult;
     const b = await buildFor(modelId, r.version, r.tree);
+    const clashes = await clashesOf(b);
+    const motion = await motionOf(b);
     const orphans = r.orphaned.map(
       (o) =>
         `This write removed ${o.ref}, which has an open comment (${L.comment(modelId, o.threadId)}): "${o.excerpt}". If that was the fix, reply and resolve it with comment; otherwise put it back (or rename instead of removing) so the comment stays pinned.`,
     );
-    const warnings = [...orphans, ...r.warnings, ...buildWarnings(b)];
+    const warnings = [...orphans, ...r.warnings, ...buildWarnings(b, clashes, motion), ...printWarnings(r.tree, b?.res ?? null)];
     ev.warnings = warnings.length;
     const ids = [...r.added, ...r.changed];
     return text({
@@ -196,9 +222,12 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
         ...(r.changed.length ? { changed: r.changed } : {}),
         ...(r.removed.length ? { removed: r.removed } : {}),
         ...(Object.keys(r.renames).length ? { renamed: r.renames } : {}),
+        ...(r.params?.length ? { params_changed: r.params } : {}),
       },
       warnings: warnings.length ? warnings : "none",
-      ...(ids.length && b ? { touched: touched(r.tree, b, ids) } : {}),
+      ...interferenceOut(clashes),
+      ...motionOut(motion),
+      ...(ids.length && b ? { touched: touched(r.tree, b, ids, motion) } : {}),
       parts: partStats(r.tree, b),
       facts_source: b ? "kernel" : "none",
       ...(r.openComments
@@ -326,12 +355,12 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
   // Light on purpose: validate() gives exact errors, and a full schema in every tool listing costs tokens.
   const FeatureIn = z.looseObject({ id: z.string(), type: z.string() }).describe("A feature, e.g. {\"id\":\"base\",\"type\":\"box\",\"size\":[80,40,6]}");
   const PartIn = z.looseObject({ id: z.string(), name: z.string().optional(), features: z.array(FeatureIn) });
-  const TreeIn = z.looseObject({ units: z.literal("mm").optional(), parts: z.array(PartIn) }).describe('The whole tree: {"units":"mm","parts":[{"id","features":[…]}]}');
+  const TreeIn = z.looseObject({ units: z.literal("mm").optional(), parts: z.array(PartIn) }).describe('The whole tree: {"units":"mm","params"?:{…},"parts":[{"id","features":[…]}]}');
   const Lock = z.string().optional().describe("Lock from start_edit. Required while the model is claimed");
   const BaseVersion = z.number().int().min(0).optional().describe("Model version you edited; rejects the write if someone saved since");
   const Summary = z.string().max(200).optional().describe("What changed, in a few words. Shown in the viewer's history");
   const KeepClaim = z.boolean().optional().describe("Keep your claim after saving (e.g. to fix warnings in another call). Default false");
-  const Id = z.string().describe("Feature or part id");
+  const Id = z.string().describe("Feature, part or joint id");
 
   server.registerTool(
     "create_model",
@@ -362,13 +391,17 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
       }
       const tree = state.tree as CadDoc;
       const b = await buildFor(id, state.version, tree);
-      const warnings = buildWarnings(b);
+      const clashes = await clashesOf(b);
+      const motion = await motionOf(b);
+      const warnings = [...buildWarnings(b, clashes, motion), ...printWarnings(tree, b?.res ?? null)];
       ev.warnings = warnings.length;
       return text({
         model_link: L.model(id),
         name: a.name,
         version: state.version,
         warnings: warnings.length ? warnings : "none",
+        ...interferenceOut(clashes),
+        ...motionOut(motion),
         parts: partStats(tree, b),
         next: "Share model_link with the person.",
       });
@@ -380,7 +413,7 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
     {
       title: "Get model",
       description:
-        "Read a model: its tree, a feature index (part, op, what each depends on and what depends on it), part measurements, build warnings, recent history, open comments and the model's notes. Call this before editing. Pass version to read an older tree (every version is kept).",
+        "Read a model: its tree, a feature index (part, op, what each depends on and what depends on it), part measurements, build warnings, interference between parts, motion (each joint swept through its range: where a moving part first hits another), recent history, open comments and the model's notes. Call this before editing. Pass version to read an older tree (every version is kept).",
       inputSchema: {
         link: Link,
         version: z.number().int().min(0).optional().describe("Read this older version instead of the current one"),
@@ -394,7 +427,9 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
       const t = (await stub.getTree(a.version)) as { version: number; tree: CadDoc };
       if (a.version !== undefined) ev.detail = "old_version";
       const b = await buildFor(modelId, t.version, t.tree);
-      const warnings = buildWarnings(b);
+      const clashes = await clashesOf(b);
+      const motion = await motionOf(b);
+      const warnings = [...buildWarnings(b, clashes, motion), ...printWarnings(t.tree, b?.res ?? null)];
       const [page, open, notes] = await Promise.all([stub.listVersions({ limit: 10 }), stub.listThreads({ status: "open" }), stub.getNotes()]);
       const history = page.versions;
       const empty = t.tree.parts.length === 0;
@@ -410,7 +445,10 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
         },
         parts: partStats(t.tree, b),
         features: featureIndex(t.tree, b),
+        ...paramsOut(t.tree),
         warnings: warnings.length ? warnings : "none",
+        ...interferenceOut(clashes),
+        ...motionOut(motion),
         history: history.map((h) => ({ version: h.version, summary: h.summary, by: h.by, at: iso(h.at) })),
         ...(open.length
           ? {
@@ -436,7 +474,7 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
     {
       title: "Resolve refs",
       description:
-        "Say exactly what a link's #refs point at. For each ref: whether it's live, renamed (and what it is now) or removed; the feature's JSON; measured facts from the built geometry (a face's area, normal, plane, bbox, which faces it meets; a feature's surviving faces and what it cuts into; a part's volume and size); what it depends on and what depends on it; and, with ?v=<n> in the link, whether it changed since the person looked. Call this before editing anything a person linked. A comment link returns the whole thread: what it's pinned to now (following renames), every reply, and the pinned ref's facts when the comment was made vs now.",
+        "Say exactly what a link's #refs point at. For each ref: whether it's live, renamed (and what it is now) or removed; the feature's JSON; measured facts from the built geometry (a face's area, normal, plane, bbox, which faces it meets; a feature's surviving faces and what it cuts into; a part's volume and size; a joint's axis in world coordinates, range, followers and its sweep); what it depends on and what depends on it; with ?v=<n> in the link, whether it changed since the person looked; and with refs in two or more parts, gap_mm: the min distance between each pair in different parts. Call this before editing anything a person linked. A comment link returns the whole thread: what it's pinned to now (following renames), every reply, and the pinned ref's facts when the comment was made vs now.",
       inputSchema: {
         link: z.string().describe("Model link with #<ref>,<ref>…, or a comment link (…?c=<id>), e.g. <origin>/m/<model>?v=12#base.top,mount-holes:2"),
         refs: z.array(z.string()).max(50).optional().describe("Refs to resolve as well as (or instead of) the link's #fragment"),
@@ -458,10 +496,12 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
       const parsed = refs.map((r) => ({ raw: r, ref: parseRef(r) }));
       const aliases: Record<string, Alias> = await stub.lookupAliases(parsed.filter((x) => x.ref && !live.has(x.ref.id)).map((x) => x.ref!.id));
       const changed = p.version !== undefined ? await stub.changedSince(p.version) : undefined;
+      const motion = doc.joints?.length ? await motionOf(b) : [];
       const changedSince = (id: string) =>
         changed === undefined ? {} : { changed_since_seen: changed === null ? `unknown (v${p.version} is older than the kept history)` : changed.includes(id) };
 
       const scope = new Set<string>();
+      const placed: { ref: string; part: string }[] = [];
       let misses = 0;
       const out = parsed.map(({ raw, ref }) => {
         if (!ref) {
@@ -486,7 +526,15 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
           renamedIn = al.version;
         }
         const target = now ?? raw;
-        const f = findFeature(doc, id)?.feature;
+        if (findJoint(doc, id)) {
+          if (ref.role || ref.instance) {
+            misses++;
+            return { ref: raw, status: "unknown_role", message: `"${id}" is a joint; joints have no faces or instances.` };
+          }
+          scope.add(id);
+          return { ref: raw, status: now ? "renamed" : "ok", ...(now ? { now, renamed_in: renamedIn } : {}), ...jointFacts(doc, b?.res ?? null, motion, id), ...changedSince(id) };
+        }
+        const f = findFeature(resolvedDoc(doc), id)?.feature;
         if (ref.role && f && !rolesOf(f).includes(ref.role)) {
           misses++;
           return { ref: raw, status: "unknown_role", message: `${f.type} "${id}" has no face "${ref.role}".`, roles: rolesOf(f) };
@@ -501,6 +549,7 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
           return { ref: raw, status: "unknown", ...(now ? { now } : {}), message: facts.message };
         }
         scope.add(id);
+        placed.push({ ref: target, part: doc.parts.some((pt) => pt.id === id) ? id : findFeature(doc, id)!.part.id });
         return {
           ref: raw,
           status: now ? "renamed" : "ok",
@@ -513,11 +562,13 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
       ev.warnings = misses;
       ev.detail = thread ? "comment" : misses ? "unknown_ref" : refs.some((r) => r.includes(".")) ? "face" : "feature";
       const extra = thread ? await commentOut(p.modelId, thread, state.version, doc) : {};
+      const gaps = await gapsFor(b, placed);
       return text({
         model: { name: state.name, link: L.model(p.modelId), version: state.version, status: state.status, ...(state.task ? { working_on: state.task } : {}) },
         ...(p.version !== undefined ? { seen_version: p.version } : {}),
         ...extra,
         refs: out,
+        ...(gaps.length ? { gap_mm: gaps } : {}),
         edit_scope: [...scope],
         facts_source: b ? "kernel" : "none",
         next: thread
@@ -599,8 +650,8 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
   const Op = z.discriminatedUnion("op", [
     z.object({
       op: z.literal("update"),
-      id: z.string().describe("Feature to change, or a part (name and appearance only)"),
-      set: z.record(z.string(), z.unknown()).describe("Fields to change, as a JSON merge patch (null deletes a field). Can't change id or type"),
+      id: z.string().describe("Feature or part to change"),
+      set: z.record(z.string(), z.unknown()).describe("Fields to change, as a JSON merge patch (null deletes a field). Can't change id or type. On a part: name, appearance, material, density, print, explode, reference. On a joint: type, part, axis, range, follows, ratio"),
     }),
     z.object({ op: z.literal("replace"), id: z.string(), feature: FeatureIn.describe("The whole new feature; its id must equal id (use to change type)") }),
     z.object({
@@ -610,8 +661,16 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
       after: z.string().optional().describe("Insert after this feature; default the end of the part"),
     }),
     z.object({ op: z.literal("add_part"), part: PartIn }),
+    z.object({
+      op: z.literal("add_joint"),
+      joint: z.looseObject({ id: z.string(), type: z.string() }).describe('A joint, e.g. {"id":"lid-hinge","type":"revolute","part":"lid","axis":"hinge-pin.side","range":[0,110]}'),
+    }),
     z.object({ op: z.literal("remove"), id: Id }),
-    z.object({ op: z.literal("rename"), id: Id, to: z.string().describe("New id. Every `at` that refers to it is rewritten, and old links follow it") }),
+    z.object({ op: z.literal("rename"), id: Id, to: z.string().describe("New id. Every `at` (and joint part, axis or follows) that refers to it is rewritten, and old links follow it") }),
+    z.object({
+      op: z.literal("params"),
+      set: z.record(z.string(), z.union([z.number(), z.string(), z.null()])).describe('Params to add or change, as a merge patch: {"wall": 4, "lip": "wall*2", "old": null} (null deletes; rejected while a feature still uses it). Every field using them follows'),
+    }),
   ]);
 
   server.registerTool(
@@ -619,7 +678,7 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
     {
       title: "Edit features",
       description:
-        "The scoped edit: change, add, remove or rename specific features (or parts) by id and leave the rest of the tree untouched. Ops apply in order and the result is validated once, so you can remove a feature and re-place what sat on it in the same call. All or nothing: any problem rejects the whole call. Returns what changed, build warnings, and fresh facts for the touched features.",
+        "The scoped edit: change, add, remove or rename specific features (or parts, or joints) by id, or change params, and leave the rest of the tree untouched. Ops apply in order and the result is validated once, so you can remove a feature and re-place what sat on it in the same call. All or nothing: any problem rejects the whole call. Returns what changed, build warnings, and fresh facts for the touched features.",
       inputSchema: {
         link: Link,
         ops: z.array(Op).min(1).max(100),

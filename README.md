@@ -51,10 +51,10 @@ Viewer (web/) ──► /api/models/:id/...  ──►  CadModel Durable Object 
   Web Worker
 ```
 
-- **The tree.** `{"units":"mm","parts":[{"id","features":[…]}]}`. Each part is one solid built from an ordered list of features: `box`, `cylinder`, `sphere`, `extrude`, `revolve` (profile edges can be arcs: `arcs`), `hole`, combined with `op` (union, subtract, intersect), placed with `position`/`rotation` or `at` an earlier flat face (`"at": "base.top"`), and repeated with `pattern`. Full schema in `schemaDoc()` (src/schema.ts), which is also what the agent reads.
+- **The tree.** `{"units":"mm","parts":[{"id","features":[…]}]}`. Each part is one solid built from an ordered list of features: `box`, `cylinder`, `sphere`, `extrude`, `revolve` (profile edges can be arcs: `arcs`), `hole`, combined with `op` (union, subtract, intersect), placed with `position`/`rotation` or `at` an earlier flat face (`"at": "base.top"`), and repeated with `pattern`. Numbers can be expressions over named `params` (`"params": {"wall": 3}`, `"height": "wall*2"`), so one value drives every feature that uses it; the stored tree keeps the expressions and the kernel builds the resolved one. Full schema in `schemaDoc()` (src/schema.ts), which is also what the agent reads.
 - **Refs.** `part`, `feature`, `feature:n` (pattern instance), `feature.role` (a face), `feature:n.role`. Roles come from the primitive (`top`, `front`, `wall`, `side-3`, …) and survive booleans: every triangle carries its ref through manifold.
 - **One Durable Object per model** holds the tree, every version, aliases, the claim, comment threads and the notes. `start_edit` claims the model for 10 minutes and the viewer shows the task and highlights the refs being changed. `edit_features` / `write_model` with the lock finish it. `base_version` rejects stale writes and says what changed.
-- **Scoped edits.** `edit_features` takes ops (`update` as a JSON merge patch, `replace`, `add`, `add_part`, `remove`, `rename`), applies them to the current tree, validates the result once, and saves all or nothing. Everything not named stays byte-identical.
+- **Scoped edits.** `edit_features` takes ops (`update` as a JSON merge patch, `replace`, `add`, `add_part`, `remove`, `rename`, `params` to set or delete params; a param still in use can't be deleted), applies them to the current tree, validates the result once, and saves all or nothing. Everything not named stays byte-identical.
 - **Ids are addresses.** Renames record an alias, so old links resolve as `renamed` with the new ref; removed ids resolve as `removed` with what they were. Reusing a removed id warns.
 - **Facts.** The Worker builds each version once (LRU per isolate) and `resolve` reads area, centroid, normal, plane offset, bbox, adjacency and patches from the mesh, plus the exact designed frame from the parameters. Part stats: volume, size, through-hole count, components.
 - **Validation is structural.** A write is rejected on schema problems (bad ids, refs to later features, unknown roles, …) with every problem listed. Build problems (a cut that empties a part) come back as warnings.
@@ -68,11 +68,11 @@ Viewer (web/) ──► /api/models/:id/...  ──►  CadModel Durable Object 
 | Tool | What |
 |---|---|
 | `create_model` | New model (optionally with its first tree); returns the link |
-| `get_model` | Tree, feature index (part, op, depends_on, dependents), part stats, warnings, history, open comments, notes; `version` reads an old tree (every version is kept) |
-| `resolve` | What a link's `#refs` mean now: status (ok / renamed / removed / unknown / unknown_role), facts, dependencies, `changed_since_seen`, `edit_scope`. A comment link (`?c=<thread>`) also returns the thread, what it's pinned to now, and facts then vs now |
+| `get_model` | Tree, feature index (part, op, depends_on, dependents), params (value, expression, the features each drives), part stats, warnings, history, open comments, notes; `version` reads an old tree (every version is kept) |
+| `resolve` | What a link's `#refs` mean now: status (ok / renamed / removed / unknown / unknown_role), facts, dependencies, the params driving each field (`params: {"size[2]": {expr, value}}`), `changed_since_seen`, `edit_scope`. A comment link (`?c=<thread>`) also returns the thread, what it's pinned to now, and facts then vs now |
 | `start_edit` | Claim the model for 10 min with a task and the refs you'll touch |
 | `write_model` | Replace the whole tree (`renames` keeps links) |
-| `edit_features` | The scoped edit |
+| `edit_features` | The scoped edit (features, parts, params) |
 | `release_edit` | Give up a claim |
 | `comment` | Reply to, resolve or reopen a thread people started (`?c=<thread>` link) |
 | `write_notes` | Replace the model's notes (whole markdown doc, with `base_version`) |

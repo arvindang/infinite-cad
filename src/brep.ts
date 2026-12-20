@@ -106,10 +106,11 @@ export function buildBrep(doc: CadDoc, built: BuildResult): { parts: BrepPart[];
       for (const f of part.features) {
         const fb = built.features[f.id];
         if (!fb || fb.error) continue;
+        const cf = fb.feature; // concrete: params resolved
         try {
           let tool: Shape3D | null = null;
           for (const inst of fb.instances) {
-            const s = own(place(own(primitive(f, inst.holeDepth ?? 0)), inst.matrix as number[]));
+            const s = own(place(own(primitive(cf, inst.holeDepth ?? 0)), inst.matrix as number[]));
             tool = tool ? own(tool.fuse(s)) : s;
           }
           if (!tool) continue;

@@ -9,6 +9,7 @@ import type { FactsSnapshot, ModelNotes, Thread, VersionDiff } from "./collab.ts
 import { type CadDoc, type Vec3, defaultOp, instanceCount, parseRef, formatRef, rolesOf, schemaDoc } from "./schema.ts";
 import { type EditOp, allIds, didYouMean, findFeature, refProblem } from "./tree.ts";
 import { compareFacts, dependencies, resolve as resolveRef } from "./facts.ts";
+import { paramsOf, resolvedDoc } from "./params.ts";
 import { type Built, buildFor, buildWarnings, factsFor, snapshotOf } from "./built.ts";
 
 /**
@@ -23,7 +24,8 @@ The contract (structural only, the design itself is yours):
 3. Ids are stable. Never renumber or rename to tidy up. When you rewrite the whole tree, keep the id of every part and feature that is still the same thing. Rename only when a feature's meaning changes, with edit_features op "rename" (or renames on write_model): old links then follow it. Don't give a removed id to something new.
 4. A link like <origin>/m/<model>#base.top,mount-holes:2 points at things: base.top is one face of the feature base (<feature>.<role>), mount-holes:2 is the second instance of a patterned feature, a bare id is a whole feature or part. Refs are comma-separated. ?v=<n> is the version the person was looking at. A link with ?c=<id> points at a comment thread.
 5. When a message has a link with #refs, call resolve on it before changing anything. It says what each ref is: the feature's JSON, measured geometry facts, what it depends on and what depends on it, and whether it changed since the person looked.
-6. Edit only what's linked. Change the referenced features with edit_features, plus features that depend on them only when the change requires it, and leave everything else as it is. write_model replaces the whole tree: use it for a new model or when the person asks for a broad change.
+6. When one value drives several features (a wall thickness, a bolt size, a clearance), declare it once in "params" and use its name in those fields, so changing it is one edit that keeps them consistent; resolve says which params drive a feature or face.
+7. Edit only what's linked. Change the referenced features with edit_features, plus features that depend on them only when the change requires it, and leave everything else as it is. write_model replaces the whole tree: use it for a new model or when the person asks for a broad change.
 
 Workflow: get_model first. To change a model: start_edit (claims it for 10 minutes; the viewer shows your task and highlights the refs you name) → edit_features or write_model with the lock and the base_version it returned. Pass the lock to every call while you hold the claim, and release_edit if you stop without saving. A write is rejected if the tree is invalid (the error lists every problem) or someone saved after your base_version; nothing is applied in either case. Geometry warnings (a cut that empties a part, a feature the kernel couldn't build) come back with each save: fix the ones you didn't intend.
 
@@ -103,9 +105,9 @@ const partStats = (doc: CadDoc, b: Built | null) =>
     };
   });
 
-/** The feature index get_model returns, for scoping edits. */
+/** The feature index get_model returns, for scoping edits. Counts come from the concrete tree (params resolved). */
 const featureIndex = (doc: CadDoc, b: Built | null) =>
-  doc.parts.flatMap((p) =>
+  resolvedDoc(doc).parts.flatMap((p) =>
     p.features.map((f, i) => {
       const { dependsOn, dependents } = dependencies(doc, f.id);
       const err = b?.res.features[f.id]?.error;
@@ -123,6 +125,19 @@ const featureIndex = (doc: CadDoc, b: Built | null) =>
       };
     }),
   );
+
+/** get_model's params block: each param's value, its expression, and the features it drives (directly or through other params). */
+function paramsOut(doc: CadDoc) {
+  const decl = doc.params;
+  if (!decl || typeof decl !== "object" || !Object.keys(decl).length) return {};
+  const r = paramsOf(doc);
+  return {
+    params: Object.fromEntries(Object.entries(decl).map(([name, v]) => [
+      name,
+      { value: name in r.values ? round(r.values[name]) : null, ...(typeof v === "string" ? { expr: v } : {}), used_by: r.uses[name] ?? [] },
+    ])),
+  };
+}
 
 /** A short line per changed feature or part after a write: did the change land where intended? */
 function touched(doc: CadDoc, b: Built | null, ids: string[]) {
@@ -196,6 +211,7 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
         ...(r.changed.length ? { changed: r.changed } : {}),
         ...(r.removed.length ? { removed: r.removed } : {}),
         ...(Object.keys(r.renames).length ? { renamed: r.renames } : {}),
+        ...(r.params?.length ? { params_changed: r.params } : {}),
       },
       warnings: warnings.length ? warnings : "none",
       ...(ids.length && b ? { touched: touched(r.tree, b, ids) } : {}),
@@ -326,7 +342,7 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
   // Light on purpose: validate() gives exact errors, and a full schema in every tool listing costs tokens.
   const FeatureIn = z.looseObject({ id: z.string(), type: z.string() }).describe("A feature, e.g. {\"id\":\"base\",\"type\":\"box\",\"size\":[80,40,6]}");
   const PartIn = z.looseObject({ id: z.string(), name: z.string().optional(), features: z.array(FeatureIn) });
-  const TreeIn = z.looseObject({ units: z.literal("mm").optional(), parts: z.array(PartIn) }).describe('The whole tree: {"units":"mm","parts":[{"id","features":[…]}]}');
+  const TreeIn = z.looseObject({ units: z.literal("mm").optional(), parts: z.array(PartIn) }).describe('The whole tree: {"units":"mm","params"?:{…},"parts":[{"id","features":[…]}]}');
   const Lock = z.string().optional().describe("Lock from start_edit. Required while the model is claimed");
   const BaseVersion = z.number().int().min(0).optional().describe("Model version you edited; rejects the write if someone saved since");
   const Summary = z.string().max(200).optional().describe("What changed, in a few words. Shown in the viewer's history");
@@ -410,6 +426,7 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
         },
         parts: partStats(t.tree, b),
         features: featureIndex(t.tree, b),
+        ...paramsOut(t.tree),
         warnings: warnings.length ? warnings : "none",
         history: history.map((h) => ({ version: h.version, summary: h.summary, by: h.by, at: iso(h.at) })),
         ...(open.length
@@ -486,7 +503,7 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
           renamedIn = al.version;
         }
         const target = now ?? raw;
-        const f = findFeature(doc, id)?.feature;
+        const f = findFeature(resolvedDoc(doc), id)?.feature;
         if (ref.role && f && !rolesOf(f).includes(ref.role)) {
           misses++;
           return { ref: raw, status: "unknown_role", message: `${f.type} "${id}" has no face "${ref.role}".`, roles: rolesOf(f) };
@@ -612,6 +629,10 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
     z.object({ op: z.literal("add_part"), part: PartIn }),
     z.object({ op: z.literal("remove"), id: Id }),
     z.object({ op: z.literal("rename"), id: Id, to: z.string().describe("New id. Every `at` that refers to it is rewritten, and old links follow it") }),
+    z.object({
+      op: z.literal("params"),
+      set: z.record(z.string(), z.union([z.number(), z.string(), z.null()])).describe('Params to add or change, as a merge patch: {"wall": 4, "lip": "wall*2", "old": null} (null deletes; rejected while a feature still uses it). Every field using them follows'),
+    }),
   ]);
 
   server.registerTool(
@@ -619,7 +640,7 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
     {
       title: "Edit features",
       description:
-        "The scoped edit: change, add, remove or rename specific features (or parts) by id and leave the rest of the tree untouched. Ops apply in order and the result is validated once, so you can remove a feature and re-place what sat on it in the same call. All or nothing: any problem rejects the whole call. Returns what changed, build warnings, and fresh facts for the touched features.",
+        "The scoped edit: change, add, remove or rename specific features (or parts) by id, or change params, and leave the rest of the tree untouched. Ops apply in order and the result is validated once, so you can remove a feature and re-place what sat on it in the same call. All or nothing: any problem rejects the whole call. Returns what changed, build warnings, and fresh facts for the touched features.",
       inputSchema: {
         link: Link,
         ops: z.array(Op).min(1).max(100),

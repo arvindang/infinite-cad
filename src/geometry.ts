@@ -10,8 +10,9 @@
 import type { Manifold, ManifoldToplevel, Mat4 } from "manifold-3d/manifold";
 import {
   type CadDoc, type Feature, type Issue, type Pattern, type Vec2, type Vec3,
-  defaultOp, formatRef, instanceCount, parseRef, profileAreaCentroid, profileEdgeIndex, profilePolyline, rolesOf, signedArea, validate,
+  defaultOp, formatRef, instanceCount, parseRef, profileAreaCentroid, profileEdgeIndex, profilePolyline, rolesOf, signedArea, checkDoc,
 } from "./schema.ts";
+import type { ParamResolution } from "./params.ts";
 
 export interface BodyMesh {
   bodyId: string;
@@ -40,6 +41,7 @@ export interface InstanceInfo {
 }
 
 export interface FeatureBuild {
+  /** The concrete feature (expressions replaced by their values). */
   feature: Feature;
   partId: string;
   op: "union" | "subtract" | "intersect";
@@ -56,6 +58,13 @@ export interface BuildResult {
   features: Record<string, FeatureBuild>;
   /** Every ref the design could produce, present or not (for "consumed" answers). */
   designedRefs: string[];
+  /**
+   * The concrete tree that was built: params and expressions replaced by their values. Anything that
+   * reads numbers from features (sizes, counts, angles) after a build reads them here, not the stored tree.
+   */
+  doc: CadDoc;
+  /** Param values, which features use them, and which fields are expressions (empty without params). */
+  params: Omit<ParamResolution, "doc" | "issues">;
   ms: number;
 }
 
@@ -254,9 +263,11 @@ function primitive(w: ManifoldToplevel, f: Feature, seg: number, holeDepth: numb
 
 // ---------- build ----------
 
-export function build(w: ManifoldToplevel, doc: CadDoc, opts: BuildOptions = {}): BuildResult {
+/** Builds the tree's concrete form (params resolved); the result carries it as `doc`. */
+export function build(w: ManifoldToplevel, source: CadDoc, opts: BuildOptions = {}): BuildResult {
   const t0 = Date.now();
-  const result: BuildResult = { ok: false, issues: validate(doc), errors: [], bodies: [], parts: {}, features: {}, designedRefs: [], ms: 0 };
+  const { issues, params: { doc, values, uses, drivenBy } } = checkDoc(source);
+  const result: BuildResult = { ok: false, issues, errors: [], bodies: [], parts: {}, features: {}, designedRefs: [], doc, params: { values, uses, drivenBy }, ms: 0 };
   if (result.issues.length) { result.ms = Date.now() - t0; return result; }
 
   const seg = opts.circularSegments ?? 48;

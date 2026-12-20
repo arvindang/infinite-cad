@@ -154,7 +154,8 @@ export function initHistory(host: ViewerHost) {
     const path = `<code>${escapeHtml(`${c.id}.${p.path}`)}</code>`;
     if (!("from" in p) || p.from === undefined) return `<li class="d-add">${path} <span class="sign">+</span> ${escapeHtml(fmt(p.to))}</li>`;
     if (!("to" in p) || p.to === undefined) return `<li class="d-rm">${path} <span class="sign">−</span> <s>${escapeHtml(fmt(p.from))}</s></li>`;
-    return `<li class="d-chg">${path} <span class="from">${escapeHtml(fmt(p.from))}</span> → <span class="to">${escapeHtml(fmt(p.to))}</span></li>`;
+    const via = p.expr ? ` <span class="muted" title="Same expression; a param it uses changed">= ${escapeHtml(p.expr)}</span>` : "";
+    return `<li class="d-chg">${path} <span class="from">${escapeHtml(fmt(p.from))}</span> → <span class="to">${escapeHtml(fmt(p.to))}</span>${via}</li>`;
   }
   function diffHtml(info: VersionInfo): string {
     const v = info.version;
@@ -183,6 +184,7 @@ export function initHistory(host: ViewerHost) {
     const d = info.detail;
     const all: [string, string][] = d
       ? [...d.added.map((id) => [id, "added"] as [string, string]), ...d.changed.map((id) => [id, "changed"] as [string, string]), ...d.removed.map((id) => [id, "removed"] as [string, string]),
+         ...(d.params ?? []).map((n) => [`params.${n}`, "changed"] as [string, string]),
          ...Object.entries(d.renames).filter(([, to]) => !d.changed.includes(to) && !d.added.includes(to)).map(([, to]) => [to, "changed"] as [string, string])]
       : info.changed.map((id) => [id, ""] as [string, string]);
     if (!all.length) return "";

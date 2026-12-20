@@ -1,6 +1,8 @@
 // Infinite CAD feature tree: types, ref parsing, roles and validation.
 // Environment-neutral: no DOM, no node APIs, no WASM.
 
+import { type ParamResolution, resolveParams } from "./params.ts";
+
 export type Vec2 = [number, number];
 export type Vec3 = [number, number, number];
 export type Op = "union" | "subtract" | "intersect";
@@ -130,6 +132,7 @@ Placement: +Z up, mm. A primitive's origin is the center of its bottom face (sph
 "at":"<feature>.<role>" puts position/rotation/pattern in that flat face's frame: origin at the face center, +Z out of the solid (into the void for a cut), X along the target feature's X for top/bottom. Only earlier features in the same part.
 pattern (one of): {linear:{count, step:[x,y,z]}}, {grid:{count:[nx,ny], step:[dx,dy]}}, {circular:{count, angle?, center?:[x,y]}}. Instance n (from 1) is <id>:<n>.
 Part fields (all optional): color "#rrggbb"; material (${Object.keys(MATERIALS).join(" ")}, or any slug with density g/cm³); print {down:"<flat face of this part>", qty?, spin?}; explode [x,y,z] direction; reference:true for a non-printing mating body (ghosted, clearance-checked, never exported).
+params {"wall":3,"lip":"wall*2"}: numbers in features may be expressions over params ("wall*2+1"; min max round floor ceil abs sqrt pi; names a-z0-9_). Edit: {"op":"params","set":{"wall":4}}.
 Refs: part | feature | feature.role | feature:n.role, e.g. base.top, mount-holes:2.wall.`;
 }
 
@@ -227,7 +230,7 @@ export interface Issue {
   code:
     | "bad_doc" | "bad_id" | "duplicate_id" | "unknown_type" | "bad_param" | "bad_ref"
     | "unknown_ref" | "forward_ref" | "unknown_role" | "not_planar" | "ambiguous_ref"
-    | "bad_op" | "too_big" | "empty_result" | "kernel_error";
+    | "bad_op" | "too_big" | "empty_result" | "kernel_error" | "bad_expr";
   message: string;
 }
 
@@ -259,8 +262,22 @@ export function indexDoc(doc: CadDoc): Map<string, FeatureIndex> {
 /**
  * Structural checks before any geometry runs. Refs must point to earlier features, which makes
  * cycles impossible by construction (the tree is an ordered list, like a CAD history).
+ * Params and expressions are resolved first; the concrete tree is what gets checked.
  */
 export function validate(doc: CadDoc): Issue[] {
+  return checkDoc(doc).issues;
+}
+
+/** validate() plus the param resolution it ran (build() uses both). */
+export function checkDoc(doc: CadDoc): { issues: Issue[]; params: ParamResolution } {
+  const params = resolveParams(doc);
+  if (params.doc === doc) return { issues: validateConcrete(doc), params };
+  // A field whose expression failed still holds its string: drop the concrete checks that repeat it.
+  const covered = (path: string) => params.issues.some((p) => p.path === path || p.path.startsWith(path + ".") || p.path.startsWith(path + "["));
+  return { issues: [...params.issues, ...validateConcrete(params.doc).filter((i) => !covered(i.path))], params };
+}
+
+function validateConcrete(doc: CadDoc): Issue[] {
   const issues: Issue[] = [];
   const add = (path: string, code: Issue["code"], message: string) => issues.push({ path, code, message });
   if (!doc || !Array.isArray(doc.parts)) {

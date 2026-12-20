@@ -9,6 +9,7 @@ import { Section } from "./section";
 import type { BuildReply, BuildRequest } from "./kernel-worker";
 import type { StepReply, StepRequest } from "./step-worker";
 import { parseRef, type CadDoc, type Ref, type Vec3 } from "../src/schema.ts";
+import { resolvedDoc } from "../src/params.ts";
 import type { CameraPose, ModelState, ServerMessage, VersionDiff, VersionInfo, VersionPage, VersionTree } from "../src/collab.ts";
 import { $, MOD, copy, escapeHtml, prefs, rememberModel, toast, viewerId, wireCopyButtons } from "./shared";
 import type { Hit, HostEvent, SelAction, Split, Tool, ViewerHost } from "./host";
@@ -1074,7 +1075,7 @@ function centroidOf(refs: string[]): THREE.Vector3 | null {
 /** The pitch circle of each circular pattern (of the given features, else all), from where its instances landed. */
 function pitchDims(ids?: Set<string>): Dim[] {
   const out: Dim[] = [];
-  for (const p of doc.parts) for (const f of p.features) {
+  for (const p of resolvedDoc(doc).parts) for (const f of p.features) {
     const n = f.pattern?.circular?.count ?? 0;
     if (n < 2 || (ids && !ids.has(f.id))) continue;
     const centers: THREE.Vector3[] = [];

@@ -3,11 +3,12 @@
 
 import type { ItemDiff, PropertyChange, VersionDiff } from "./collab.ts";
 import { type CadDoc, type Feature, type Issue, type Part, ID_RE, PART_FIELDS, instanceCount, parseRef, rolesOf, validate } from "./schema.ts";
+import { paramUsers, paramsOf, resolvedDoc, valueAt } from "./params.ts";
 
 // ---------- canonical JSON ----------
 
 const KEY_ORDER = [
-  "units", "parts", "id", "name", "type", "op", "at", "position", "rotation",
+  "units", "params", "parts", "id", "name", "type", "op", "at", "position", "rotation",
   "size", "diameter", "diameterTop", "height", "depth", "points", "arcs", "edges", "angle", "center",
   "pattern", "linear", "grid", "circular", "count", "step", "note", "features",
 ];
@@ -57,11 +58,28 @@ export function allIds(doc: CadDoc): string[] {
 
 // ---------- diff ----------
 
-export interface TreeDiff { added: string[]; changed: string[]; removed: string[] }
+export interface TreeDiff {
+  added: string[];
+  changed: string[];
+  removed: string[];
+  /** Param names added, changed or removed. */
+  params: string[];
+}
+
+/** Each expression field of a feature with the value it resolves to, or undefined when it has none. */
+function drivenValues(doc: CadDoc, id: string): Record<string, unknown> | undefined {
+  const r = paramsOf(doc);
+  const paths = r.drivenBy[id];
+  if (!paths) return undefined;
+  const f = findFeature(r.doc, id)?.feature;
+  return Object.fromEntries(Object.keys(paths).map((p) => [p, valueAt(f, p)]));
+}
 
 /**
- * By id. A feature is "changed" when its canonical JSON or its part differs; a part when any of its
- * own fields (name, color, print, …) does (feature membership shows up as added/removed features). Reordering alone isn't reported.
+ * By id. A feature is "changed" when its canonical JSON or its part differs, or when a field that's
+ * an expression resolves to another value (a param it uses changed); a part when any of its own
+ * fields (name, color, print, …) does (feature membership shows up as added/removed features).
+ * Reordering alone isn't reported. `params` lists the params that differ.
  */
 export function diff(prev: CadDoc, next: CadDoc): TreeDiff {
   const key = (d: CadDoc) => {
@@ -69,17 +87,32 @@ export function diff(prev: CadDoc, next: CadDoc): TreeDiff {
     for (const p of d.parts ?? []) {
       const { features: _f, ...head } = p;
       m.set(p.id, canonical({ part: true, ...head }));
-      for (const f of p.features ?? []) m.set(f.id, canonical({ part: p.id, f }));
+      for (const f of p.features ?? []) {
+        const r = drivenValues(d, f.id);
+        m.set(f.id, canonical(r ? { part: p.id, f, r } : { part: p.id, f }));
+      }
     }
     return m;
   };
   const a = key(prev), b = key(next);
-  const out: TreeDiff = { added: [], changed: [], removed: [] };
+  const out: TreeDiff = { added: [], changed: [], removed: [], params: paramChanges(prev, next).map((c) => c.path) };
   for (const [id, v] of b) {
     if (!a.has(id)) out.added.push(id);
     else if (a.get(id) !== v) out.changed.push(id);
   }
   for (const id of a.keys()) if (!b.has(id)) out.removed.push(id);
+  return out;
+}
+
+/** Per-param changes, path = the param name. */
+function paramChanges(prev: CadDoc, next: CadDoc): PropertyChange[] {
+  const a = (isPlain(prev.params) ? prev.params : {}) as Record<string, unknown>, b = (isPlain(next.params) ? next.params : {}) as Record<string, unknown>;
+  const out: PropertyChange[] = [];
+  for (const k of [...new Set([...Object.keys(b), ...Object.keys(a)])]) {
+    if (!(k in a)) out.push({ path: k, to: b[k] });
+    else if (!(k in b)) out.push({ path: k, from: a[k] });
+    else if (canonical(a[k]) !== canonical(b[k])) out.push({ path: k, from: a[k], to: b[k] });
+  }
   return out;
 }
 
@@ -91,7 +124,7 @@ export function refProblem(doc: CadDoc, ref: string): string | null {
   if (!r) return `"${ref}" is not a ref (expected part, feature, feature:n, feature.role or feature:n.role)`;
   const part = (doc.parts ?? []).find((p) => p.id === r.id);
   if (part) return r.role || r.instance ? `"${r.id}" is a part; parts have no faces or instances (faces belong to features: <feature>.<role>)` : null;
-  const loc = findFeature(doc, r.id);
+  const loc = findFeature(resolvedDoc(doc), r.id); // counts and roles can depend on params
   if (!loc) return `no part or feature "${r.id}"`;
   const f = loc.feature;
   const n = instanceCount(f.pattern);
@@ -151,6 +184,8 @@ export function propertyDiff(prev: CadDoc, next: CadDoc, renames: Record<string,
   const partOf = (id: string) => fwd.get(id) ?? id;
 
   const changes: ItemDiff[] = [];
+  const pc = paramChanges(prev, next);
+  if (pc.length) changes.push({ id: "params", kind: "params", part: "", change: "changed", props: pc });
   for (const it of b.values()) {
     const was = back.get(it.id);
     if (was === undefined) {
@@ -161,6 +196,7 @@ export function propertyDiff(prev: CadDoc, next: CadDoc, renames: Record<string,
     const props: PropertyChange[] = [];
     if (it.kind === "feature" && partOf(old.part) !== it.part) props.push({ path: "part", from: old.part, to: it.part });
     propChanges(old.value, it.value, "", props);
+    if (it.kind === "feature") resolvedChanges(prev, was, next, it.id, props);
     if (was !== it.id) changes.push({ id: it.id, was, kind: it.kind, part: it.part, change: "renamed", props });
     else if (props.length) changes.push({ id: it.id, kind: it.kind, part: it.part, change: "changed", props });
   }
@@ -182,6 +218,22 @@ export function propertyDiff(prev: CadDoc, next: CadDoc, renames: Record<string,
   return { renames: effective, changes, reordered };
 }
 
+/**
+ * Expression fields whose source didn't change but whose value did (a param they use changed):
+ * one change per field, with the values and the expression.
+ */
+function resolvedChanges(prev: CadDoc, was: string, next: CadDoc, id: string, props: PropertyChange[]) {
+  const now = drivenValues(next, id);
+  if (!now) return;
+  const then = findFeature(paramsOf(prev).doc, was)?.feature;
+  const exprs = paramsOf(next).drivenBy[id];
+  for (const [path, to] of Object.entries(now)) {
+    if (props.some((p) => path === p.path || path.startsWith(p.path + "[") || path.startsWith(p.path + "."))) continue;
+    const from = valueAt(then, path);
+    if (canonical(from) !== canonical(to)) props.push({ path, from, to, expr: exprs[path] });
+  }
+}
+
 // ---------- applyOps ----------
 
 export type EditOp =
@@ -190,7 +242,8 @@ export type EditOp =
   | { op: "add"; feature: Feature; part?: string; after?: string }
   | { op: "add_part"; part: Part }
   | { op: "remove"; id: string }
-  | { op: "rename"; id: string; to: string };
+  | { op: "rename"; id: string; to: string }
+  | { op: "params"; set: Record<string, number | string | null> };
 
 export type ApplyResult =
   | {
@@ -233,6 +286,8 @@ export function applyOps(doc: CadDoc, ops: EditOp[]): ApplyResult {
   const touched = new Map<string, number>(); // id -> last op index that touched it
   const removedBy = new Map<string, number>();
   const renames: Record<string, string> = {};
+  const deletedParams = new Map<string, number>(); // param -> op index that deleted it
+  let paramsOp = -1;
   const fail = (i: number, message: string) => issues.push({ path: `ops[${i}]`, code: "bad_op", message: `${opLabel(ops[i], i)}: ${message}` });
   const exists = (id: string) => allIds(next).includes(id);
   const hint = (id: string) => { const s = didYouMean(next, id); return s.length ? ` (did you mean ${s.map((x) => `"${x}"`).join(", ")}?)` : ""; };
@@ -340,17 +395,41 @@ export function applyOps(doc: CadDoc, ops: EditOp[]): ApplyResult {
         touched.set(op.to, i);
         return;
       }
+      case "params": {
+        if (!isPlain(op.set) || !Object.keys(op.set).length) return fail(i, 'set must be an object of params to change, e.g. {"wall": 4, "lip": "wall*2", "old": null} (null deletes)');
+        const cur: Record<string, number | string> = isPlain(next.params) ? { ...next.params } : {};
+        for (const [k, v] of Object.entries(op.set)) {
+          if (v === null) {
+            if (!(k in cur)) return fail(i, `no param "${k}" to delete${Object.keys(cur).length ? ` (params: ${Object.keys(cur).join(", ")})` : ""}`);
+            delete cur[k];
+            deletedParams.set(k, i);
+          } else {
+            cur[k] = v;
+            deletedParams.delete(k);
+          }
+        }
+        if (Object.keys(cur).length) next.params = cur;
+        else delete next.params;
+        paramsOp = i;
+        return;
+      }
       default:
-        return fail(i, `unknown op ${JSON.stringify((op as { op?: unknown })?.op)} (expected update, replace, add, add_part, remove, rename)`);
+        return fail(i, `unknown op ${JSON.stringify((op as { op?: unknown })?.op)} (expected update, replace, add, add_part, remove, rename, params)`);
     }
   });
+  for (const [name, i] of deletedParams) {
+    const users = paramUsers(next, name);
+    if (users.length) fail(i, `can't delete param "${name}": still used by ${users.join(", ")}. Change those in the same edit, or keep the param`);
+  }
   if (issues.length) return { ok: false, issues };
 
   // Validate once, then attribute each issue to the op that caused it.
   for (const iss of validate(next)) {
     const id = idAtPath(next, iss.path);
     const atId = iss.path.endsWith(".at") && id ? parseRef(String(findFeature(next, id)?.feature.at ?? ""))?.id : undefined;
-    if (atId != null && removedBy.has(atId) && !exists(atId)) {
+    if (paramsOp >= 0 && (iss.path.startsWith("params") || (iss.code === "bad_expr" && !(id != null && touched.has(id))))) {
+      issues.push({ ...iss, message: `${opLabel(ops[paramsOp], paramsOp)}: ${iss.message}` });
+    } else if (atId != null && removedBy.has(atId) && !exists(atId)) {
       const i = removedBy.get(atId)!;
       issues.push({ ...iss, message: `${opLabel(ops[i], i)}: "${id}" is placed on ${findFeature(next, id!)?.feature.at} (at); remove or re-place it in the same edit. ${iss.message}` });
     } else if (id != null && touched.has(id)) {

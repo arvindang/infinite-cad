@@ -55,6 +55,8 @@ export interface CommitResult {
   changed: string[];
   removed: string[];
   renames: Record<string, string>;
+  /** Param names added, changed or removed. */
+  params: string[];
   warnings: string[];
   unchanged: boolean;
   /** Open threads this write detached (their ref was removed or no longer resolves). */
@@ -667,10 +669,10 @@ export class CadModel extends DurableObject<Env> {
       this.broadcast(this.claimMessage());
     };
 
-    if (!d.added.length && !d.changed.length && !d.removed.length) {
+    if (!d.added.length && !d.changed.length && !d.removed.length && !d.params.length) {
       finish();
       return {
-        version: cur, tree: prev, added: [], changed: [], removed: [], renames: {}, unchanged: true,
+        version: cur, tree: prev, added: [], changed: [], removed: [], renames: {}, params: [], unchanged: true,
         warnings: ["Nothing changed: the tree is the same as v" + cur + "."], orphaned: [], openComments: this.openCount(),
       };
     }
@@ -715,6 +717,7 @@ export class CadModel extends DurableObject<Env> {
       removed,
       renames,
       restoredFrom: opts.restoredFrom ?? null,
+      ...(d.params.length ? { params: d.params } : {}),
     };
     this.sql.exec(
       "INSERT INTO versions (version, tree, summary, changed, by, created_at, detail) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -744,7 +747,7 @@ export class CadModel extends DurableObject<Env> {
       if (Object.keys(moved).length) this.broadcast({ type: "thread-targets", version, targets: moved });
     }
     finish();
-    return { version, tree, added: d.added, changed: d.changed, removed, renames, warnings, unchanged: false, orphaned, openComments: this.openCount() };
+    return { version, tree, added: d.added, changed: d.changed, removed, renames, params: d.params, warnings, unchanged: false, orphaned, openComments: this.openCount() };
   }
 
   // ---------- comments ----------

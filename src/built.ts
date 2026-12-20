@@ -6,7 +6,8 @@ import { ToolError } from "./model-file.ts";
 import { type CadDoc, parseRef, rolesOf } from "./schema.ts";
 import { findFeature, refProblem } from "./tree.ts";
 import { type BuildResult, build } from "./geometry.ts";
-import { type FactIndex, dependencies, indexFacts, resolve as resolveRef, snapshotFacts, sourceSnapshot } from "./facts.ts";
+import { paramsOf } from "./params.ts";
+import { type FactIndex, dependencies, drivenParams, indexFacts, resolve as resolveRef, snapshotFacts, sourceSnapshot } from "./facts.ts";
 import { loadManifold } from "./manifold-worker.ts";
 
 export interface Built {
@@ -49,16 +50,19 @@ export function sourceOnly(doc: CadDoc, refStr: string): Record<string, unknown>
   const part = doc.parts.find((p) => p.id === r.id);
   if (part) return { kind: "part", features: part.features.map((f) => f.id) };
   const loc = findFeature(doc, r.id)!;
+  const pr = paramsOf(doc);
+  const concrete = findFeature(pr.doc, r.id)?.feature ?? loc.feature;
   const { dependsOn, dependents } = dependencies(doc, r.id);
   return {
     kind: r.role ? "face" : "feature",
     part: loc.part.id,
     feature: r.id,
     type: loc.feature.type,
-    ...(r.role ? { role: r.role } : { roles: rolesOf(loc.feature) }),
+    ...(r.role ? { role: r.role } : { roles: rolesOf(concrete) }),
     dependsOn,
     dependents,
     source: loc.feature,
+    ...drivenParams(pr.drivenBy[r.id], concrete),
   };
 }
 

@@ -345,6 +345,46 @@ const staleRefs = gm.notes.stale_refs ?? [];
 ok(staleRefs.some((r) => r.ref === "base.top" && r.now === "plate.top") && staleRefs.some((r) => r.ref === "lid-knob" && r.removed_in > 0), "and the refs in them that were renamed or removed");
 ok((await call("write_notes", { link, markdown: n2.body, base_version: 2 })).notes_version === 2, "writing identical notes is a no-op");
 
+// 13b. params: one value drives several features
+{
+  const pm = await call("create_model", {
+    name: "Params tray",
+    tree: {
+      units: "mm",
+      params: { wall: 3, lip: "wall * 2", n: 3 },
+      parts: [{ id: "tray", features: [
+        { id: "floor", type: "box", size: [60, 40, "wall"] },
+        { id: "rim", type: "box", size: [60, 40, "lip"], at: "floor.top" },
+        { id: "pegs", type: "cylinder", diameter: "wall + 1", height: 4, at: "rim.top", position: [-20, 0, 0], pattern: { linear: { count: "n", step: [20, 0, 0] } } },
+        { id: "tab", type: "box", size: [10, 10, 2], position: [40, 0, 0] },
+      ] }],
+    },
+  });
+  const plink = pm.model_link;
+  ok(pm.version === 1 && pm.warnings === "none" && pm.parts[0].size[2] === 13, "a model with params builds from the concrete values");
+  const g = await call("get_model", { link: plink });
+  ok(g.params?.wall?.value === 3 && g.params.lip.value === 6 && g.params.lip.expr === "wall * 2" && g.params.wall.used_by.join() === "floor,rim,pegs", "get_model lists params, values and the features they drive");
+  ok(g.tree.parts[0].features[0].size[2] === "wall" && g.features.find((f) => f.id === "pegs").instances === 3, "the stored tree keeps expressions; the index counts resolved instances");
+  const rp = await call("resolve", { link: `${plink}#rim.top,pegs:2` });
+  ok(rp.refs[0].params?.["size[2]"]?.expr === "lip" && rp.refs[0].params["size[2]"].value === 6 && rp.refs[0].source.size[2] === "lip", "resolve says which param drives a face");
+  ok(rp.refs[1].status === "ok" && rp.refs[1].params?.diameter?.value === 4, "resolve on a pattern instance whose count is a param");
+  const pe = await call("edit_features", { link: plink, ops: [{ op: "params", set: { wall: 4 } }], base_version: 1, summary: "Thicker wall" });
+  ok(pe.saved.version === 2 && pe.saved.changed?.slice().sort().join() === "floor,pegs,rim" && pe.saved.params_changed?.join() === "wall", "a params op changes every feature it drives, and only those");
+  ok(pe.parts[0].size[2] === 4 + 8 + 4, "and the geometry follows");
+  const pr2 = await call("resolve", { link: `${base}/m/${plink.split("/").pop()}?v=1#tab,floor` });
+  ok(pr2.refs[0].changed_since_seen === false && pr2.refs[1].changed_since_seen === true, "changed_since_seen follows resolved values");
+  const del = await call("edit_features", { link: plink, ops: [{ op: "params", set: { n: null } }] }, true);
+  ok(del.includes('can\'t delete param "n"') && del.includes('"pegs"'), "deleting a param that's still used is rejected, naming its users");
+  const typo = await call("edit_features", { link: plink, ops: [{ op: "update", id: "tab", set: { size: [10, "wal", 2] } }] }, true);
+  ok(typo.includes('unknown param "wal" (did you mean "wall"?)'), "a typo in an expression gets a did-you-mean");
+  const add = await call("edit_features", { link: plink, ops: [{ op: "params", set: { spare: 1 } }] });
+  ok(add.saved.version === 3 && !add.saved.changed && add.saved.params_changed?.join() === "spare", "adding an unused param still saves a version");
+  const pd = await (await rest(`/api/models/${plink.split("/").pop()}/diff?from=1&to=2`)).json();
+  const pitem = pd.changes.find((c) => c.kind === "params");
+  ok(pitem?.props[0]?.path === "wall" && pd.changes.find((c) => c.id === "floor")?.props[0]?.expr === "wall", "the history diff shows the param and the values it moved");
+  ok((await rest(`/api/models/${plink.split("/").pop()}`, "DELETE")).ok, "params model cleaned up");
+}
+
 // 14. trash
 ok((await rest(`/api/models/${id}`, "DELETE")).ok && (await rest(`/api/models/${id}`)).status === 410, "a deleted model reads as gone (410)");
 const deleted = await call("get_model", { link }, true);

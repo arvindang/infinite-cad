@@ -3,12 +3,13 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { type Body, disposeBody, toBody } from "./mesh";
-import { type ExportFormat, FORMATS, exportBodies } from "./export";
-import { type Dim, DimLayer, type Unit, UNITS, boxDims, faceDims, formatLength, pitchCircle } from "./measure";
+import { type ExportFormat, FORMATS, exportBodies, exportPlate } from "./export";
+import { type Dim, DimLayer, type Unit, UNITS, boxDims, faceDims, formatLength, formatMass, pitchCircle } from "./measure";
 import { Section } from "./section";
 import type { BuildReply, BuildRequest } from "./kernel-worker";
 import type { StepReply, StepRequest } from "./step-worker";
-import { parseRef, type CadDoc, type Ref, type Vec3 } from "../src/schema.ts";
+import { densityOf, parseRef, type CadDoc, type Ref, type Vec3 } from "../src/schema.ts";
+import type { PartStats } from "../src/geometry.ts";
 import type { CameraPose, ModelState, ServerMessage, VersionDiff, VersionInfo, VersionPage, VersionTree } from "../src/collab.ts";
 import { $, MOD, copy, escapeHtml, prefs, rememberModel, toast, viewerId, wireCopyButtons } from "./shared";
 import type { Hit, HostEvent, SelAction, Split, Tool, ViewerHost } from "./host";
@@ -104,6 +105,8 @@ let allRefs: string[] = [];
 const refInfo = new Map<string, { ref: Ref; body: Body; index: number }>();
 const partOfFeature = new Map<string, string>();
 const partIds = new Set<string>();
+const partColor = new Map<string, THREE.Color>(); // part id -> its `color`, the base its highlights restore to
+let partStats: Record<string, PartStats> = {}; // from the build on screen: volumes for mass
 
 function setModel(meshes: Body[], next: CadDoc) {
   for (const b of bodies) {
@@ -127,8 +130,10 @@ function setModel(meshes: Body[], next: CadDoc) {
   allRefs = [...refInfo.keys()];
   partOfFeature.clear();
   partIds.clear();
+  partColor.clear();
   for (const p of doc.parts) {
     partIds.add(p.id);
+    if (p.color) partColor.set(p.id, new THREE.Color(p.color));
     for (const f of p.features) partOfFeature.set(f.id, p.id);
   }
   faceCache.clear();
@@ -183,10 +188,14 @@ const flashC = new THREE.Color();
 function paintRef(b: Body, r: number) {
   const ref = b.refs[r];
   const p = pal();
-  tmp.setHex(p.body);
+  const own = partColor.get(b.id);
+  if (own) {
+    tmp.copy(own);
+    if (theme === "dark") tmp.multiplyScalar(0.8); // as the default body is dimmer in dark
+  } else tmp.setHex(p.body);
   accentC.setHex(p.accent);
   const sel = selectedRefs.has(ref), hov = hoverRefs.has(ref);
-  if (sel) tmp.lerp(accentC, hov ? 0.9 : 0.75);
+  if (sel) tmp.lerp(accentC, own ? (hov ? 1 : 0.9) : hov ? 0.9 : 0.75); // a colored part needs more to read as selected
   else if (hov) tmp.lerp(accentC, 0.35);
   else if (pulseRefs.has(ref)) tmp.lerp(accentC, pulseAmt);
   const f = flashAmt.get(ref);
@@ -587,6 +596,7 @@ function built(r: BuildReply, job: NonNullable<typeof building>) {
   errors = r.errors;
   const before = shownVersion;
   shownVersion = job.version;
+  partStats = r.parts;
   setModel(r.bodies.map((m) => toBody(m, material, edgeMaterial)), job.tree);
   renderTree();
   const first = firstBuild && bodies.length > 0;
@@ -722,7 +732,7 @@ function renderTree() {
   }
   const role = (key: string, label: string) => `<li><button class="row role" data-key="${key}"><span class="id">${label}</span></button></li>`;
   treeEl.innerHTML = !doc.parts.length ? `<li class="none">No parts yet</li>` : doc.parts.map((part) => `
-    <li><button class="row part ${errored.has(part.id) ? "err" : ""}" data-key="${part.id}"><span class="id">${part.id}</span><span class="op">${escapeHtml(part.name ?? "part")}</span></button>
+    <li><button class="row part ${errored.has(part.id) ? "err" : ""}" data-key="${part.id}" title="${escapeHtml(partTitle(part.id))}">${part.color ? `<span class="swatch" style="background:${part.color}"></span>` : ""}<span class="id">${part.id}</span><span class="op">${escapeHtml([part.name ?? "part", massOf(part.id) != null ? formatMass(massOf(part.id)!, unit) : ""].filter(Boolean).join(" · "))}</span></button>
       <ol>${part.features.map((f) => {
         const refs = present.get(f.id) ?? [];
         const instances = [...new Set(refs.map((r) => r.instance).filter((n): n is number => n != null))].sort((a, b) => a - b);
@@ -739,6 +749,18 @@ function renderTree() {
     </li>`).join("");
   markTree();
   emit("tree");
+}
+/** Grams, when the part has a material or density and built. */
+function massOf(id: string): number | null {
+  const p = doc.parts.find((x) => x.id === id), s = partStats[id];
+  const d = p ? densityOf(p) : null;
+  return p && s && d != null ? (s.volume * d) / 1000 : null;
+}
+function partTitle(id: string): string {
+  const p = doc.parts.find((x) => x.id === id), s = partStats[id], m = massOf(id);
+  if (!p || !s) return "";
+  const vol = unit === "in" ? `${Number((s.volume / 16387.064).toFixed(3))} in³` : unit === "m" ? `${Number((s.volume / 1e9).toPrecision(4))} m³` : `${Number((s.volume / 1000).toFixed(2))} cm³`;
+  return [p.material, vol, m != null ? formatMass(m, unit) : ""].filter(Boolean).join(" · ");
 }
 /** Selection and hover classes only: the tree's markup is rebuilt per version, not per click. */
 function markTree() {
@@ -833,7 +855,7 @@ function renderSelBar() {
   const hint = selHint?.();
   if (hint) return void (bar.innerHTML = `<span class="hint">${hint}</span>`);
   bar.innerHTML = measuring && doc.parts.length && !(building && firstBuild)
-    ? `<span class="hint">Measuring every part · <b>${coarse.matches ? "Tap" : "Click"}</b> a face to measure only it${coarse.matches ? "" : ` · <kbd>U</kbd> ${unit}`}</span>`
+    ? `<span class="hint">Measuring every part${totalMass() != null ? ` · ${formatMass(totalMass()!, unit)}` : ""} · <b>${coarse.matches ? "Tap" : "Click"}</b> a face to measure only it${coarse.matches ? "" : ` · <kbd>U</kbd> ${unit}`}</span>`
     : building && firstBuild
     ? `<span class="hint"><span class="pulse"></span> Building…</span>`
     : !doc.parts.length
@@ -853,6 +875,11 @@ $("#selBar").addEventListener("click", (e) => {
   if (act === "parent") setSelection(selection.map((k) => parent(k) ?? k));
   selActions.find((a) => a.act === act)?.run();
 });
+/** Mass of every part that has one (null when none does). */
+function totalMass(): number | null {
+  const ms = doc.parts.map((p) => massOf(p.id)).filter((m): m is number => m != null);
+  return ms.length ? ms.reduce((a, b) => a + b, 0) : null;
+}
 function copyLink() {
   const n = selection.length;
   copy(link(), n ? `Copied link to ${n === 1 ? selection[0] : `${n} refs`}` : "Copied model link");
@@ -1144,6 +1171,7 @@ function cycleUnit() {
   if (!measuring) setMeasuring(true);
   else refreshDims(), renderSelBar();
   if (section.on) renderSection();
+  renderTree(); // masses follow the units
   toast(`Units: ${unit === "in" ? "inches" : unit === "m" ? "metres" : "millimetres"}`, 900);
 }
 $("#unitLabel").textContent = unit;
@@ -1210,7 +1238,8 @@ async function exportAs(id: ExportFormat["id"]) {
   try {
     if (id === "step") ({ blob, note } = await exactStep(doc, title));
     else if (id === "dxf") ({ blob, note } = await exactDxf(doc));
-    else blob = await exportBodies(id, bodies, title);
+    else if (id === "plate") ({ blob, note } = exportPlate(bodies, doc));
+    else blob = await exportBodies(id, bodies, title, doc);
   } catch (err) {
     console.error(err);
     const why = id === "dxf" && err instanceof Error ? ` (${escapeHtml(err.message)})` : "";

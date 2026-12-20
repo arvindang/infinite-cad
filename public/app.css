@@ -129,6 +129,7 @@ body.tree-open .tree-panel { display: block; }
 .row.in { color: var(--accent); }
 .row.part { font-weight: 600; }
 .row.part .id { font-weight: 600; }
+.row.part .swatch { width: 10px; height: 10px; border-radius: 3px; flex: none; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 25%, transparent); }
 .row.role, .row.inst { color: var(--muted); padding: 2px 8px; min-height: 22px; }
 .row.role.on, .row.inst.on, .row.role.in, .row.inst.in { color: var(--accent); }
 .row.absent .id { color: var(--muted); text-decoration: line-through; }

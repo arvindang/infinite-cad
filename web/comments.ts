@@ -89,8 +89,10 @@ export function initComments(host: ViewerHost) {
     const seen = new Set<string>();
     if (show) {
       const cur = activeThread()?.id;
-      const place = (id: string, p: THREE.Vector3, n: THREE.Vector3, html: string, cls: string, title: string) => {
-        const s = placer.project(p.clone().addScaledVector(n, 1e-3 * placer.modelSize()));
+      // spots are model coordinates: toWorld puts them where the part is drawn (exploded, on the plate), null if hidden
+      const place = (id: string, key: string, p: THREE.Vector3, n: THREE.Vector3, html: string, cls: string, title: string) => {
+        const w = host.toWorld(key, p.clone().addScaledVector(n, 1e-3 * placer.modelSize()));
+        const s = w ? placer.project(w) : { x: 0, y: 0, off: true, behind: false };
         pinAt.set(id, s);
         if (s.off) return;
         seen.add(id);
@@ -116,11 +118,11 @@ export function initComments(host: ViewerHost) {
         n++;
         const first = t.comments[0];
         const count = t.comments.length;
-        place(t.id, spot.point, spot.normal, `${avatar(first)}${count > 1 ? `<i>${count}</i>` : ""}`,
+        place(t.id, spot.key, spot.point, spot.normal, `${avatar(first)}${count > 1 ? `<i>${count}</i>` : ""}`,
           `${t.status}${t.id === cur ? " active" : ""}`, `${first.authorName}: ${first.body.slice(0, 80)}`);
       }
       const d = draft();
-      if (d?.ref && d.point && d.normal) place("draft", d.point, d.normal, `<span class="av" style="--c:var(--accent)">+</span>`, "draft active", "New comment");
+      if (d?.ref && d.point && d.normal) place("draft", d.ref, d.point, d.normal, `<span class="av" style="--c:var(--accent)">+</span>`, "draft active", "New comment");
     }
     for (const [id, el] of pinEls)
       if (!seen.has(id)) {

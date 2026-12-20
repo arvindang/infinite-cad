@@ -3,9 +3,14 @@
 import type * as THREE from "three";
 import type { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import type { CadDoc } from "../src/schema.ts";
+import type { BuildResult } from "../src/geometry.ts";
 import type { CameraPose, ServerMessage } from "../src/collab.ts";
 
-/** A ray hit on the model: the face ref, the world point (mm) and the triangle's world normal. */
+/**
+ * A ray hit on the model: the face ref, and the point (mm) and triangle normal in model coordinates (where the
+ * face is in the tree, which is where it's drawn unless the part is moved: exploded, on the plate, posed).
+ * host.toWorld() maps a model point to where it's drawn.
+ */
 export interface Hit {
   ref: string;
   point: THREE.Vector3;
@@ -39,7 +44,10 @@ export interface Split {
   pass(i: 0 | 1): void;
 }
 
-export type HostEvent = "selection" | "build" | "tree" | "theme" | "load" | "render" | "claim" | "resize";
+export type HostEvent = "selection" | "build" | "tree" | "theme" | "load" | "render" | "claim" | "resize" | "bodies";
+
+/** Params syncUrl keeps in the address bar. arr, ex and iso are view state that copied links keep too. */
+export type UrlParam = "c" | "pin" | "cmp" | "arr" | "ex" | "iso";
 
 export interface ViewerHost {
   modelId: string;
@@ -62,13 +70,13 @@ export interface ViewerHost {
   parent(key: string): string | null;
   /** The key if it exists, else its nearest existing ancestor, else null. */
   resolveKey(key: string): string | null;
-  /** A face ref's triangles: non-indexed world positions, vertex range [start, start + count). */
+  /** A face ref's triangles: non-indexed model positions (toWorld() for where they're drawn), vertex range [start, start + count). */
   refRange(ref: string): { positions: Float32Array; start: number; count: number } | null;
 
   selection(): string[];
   setSelection(keys: string[], opts?: { fit?: boolean }): void;
   setHover(key: string | null): void;
-  /** Client (CSS px) coordinates to a hit; null over empty space or while bodies are hidden. */
+  /** Client (CSS px) coordinates to a hit; null over empty space, hidden parts or while bodies are hidden. */
   pickHit(x: number, y: number): Hit | null;
   /** The hit of the last canvas click or tap (phones anchor comments with it). */
   lastHit(): Hit | null;
@@ -90,8 +98,29 @@ export interface ViewerHost {
   insets(): { left: number; right: number };
   /** Two viewports inside the visible area, or null for one. */
   setSplit(s: Split | null): void;
-  /** Hide the model's own bodies (compare draws its own); live updates stay hidden. */
+  /** Hide the model's own bodies (compare draws its own); live updates stay hidden. Emits "bodies". */
   setBodiesHidden(on: boolean): void;
+  bodiesHidden(): boolean;
+
+  // per-part placement (web/arrange.ts: exploded view, plate, isolate; motion poses go through arrange)
+  /** The built bodies (one per part) with their feature lines, e.g. to draw copies. */
+  bodies(): { id: string; mesh: THREE.Mesh; edges: THREE.LineSegments }[];
+  /** The last build on screen (bodies, part stats, features), or null before the first. */
+  buildResult(): BuildResult | null;
+  /**
+   * Model → world matrix per part (missing = identity), kept across builds until replaced; null = all at identity.
+   * Picking, fitting, measuring and pins follow. `why` is what a refused Section says while parts are moved.
+   */
+  setPartMatrices(m: Map<string, THREE.Matrix4> | null, why?: string): void;
+  /** Which parts are drawn and pickable (null = all). */
+  setPartShown(fn: ((part: string) => boolean) | null): void;
+  partShown(part: string): boolean;
+  /** A model point on a key's part to where it's drawn now; null when that part is hidden or the key isn't on screen. */
+  toWorld(key: string, p: THREE.Vector3): THREE.Vector3 | null;
+  /** The box fitAll frames and the grid sits under while it returns one (the plate and its bed); null = the bodies. Setting it re-sizes the grid. */
+  setSceneBox(fn: (() => THREE.Box3 | null) | null): void;
+  /** Frame everything shown (the whole-model fit, Shift+1). */
+  fitAll(): void;
   setMeasuring(on: boolean): void;
 
   /** Phones: one bottom sheet at a time. Claiming closes every other open sheet with its close(). */
@@ -101,13 +130,13 @@ export interface ViewerHost {
   /** Build and show version n pinned (keeps &pin in the URL); null = back to latest. Resolves once it's on screen or failed. */
   showVersion(v: number | null): Promise<void>;
   /** Extra URL params syncUrl keeps: ?v=<shown>[&pin][&cmp=…][&c=…]#sel. "pin" is written bare. null removes. */
-  setUrlParam(key: "c" | "pin" | "cmp", value: string | null): void;
-  urlParam(key: "c" | "pin" | "cmp"): string | null;
+  setUrlParam(key: UrlParam, value: string | null): void;
+  urlParam(key: UrlParam): string | null;
 
   /** Unmodified keydowns (Shift allowed, not Escape), outside inputs, before the viewer's own keys. Return true = handled. */
   onKey(fn: (e: KeyboardEvent) => boolean): void;
   /** Esc after menus and popovers close, before the viewer clears the selection. Lower priority runs first; true = handled.
-   *  Order: 10 comment popover, 20 compare, 30 comment mode, 40 notes/history panel, 50 pinned version. */
+   *  Order: 10 comment popover, 20 compare, 30 comment mode, 40 notes/history panel, 50 pinned version, 60 isolate. */
   onEscape(priority: number, fn: () => boolean): void;
   addSelAction(a: SelAction): void;
   /** The selection bar's hint while nothing is selected (inner html of .hint); return null for the viewer's own. */

@@ -23,6 +23,13 @@ export const FORMATS: ExportFormat[] = [
   { id: "plate", label: "Plate 3MF", ext: "plate.3mf", note: "Print bed · on print faces, with copies" },
 ];
 
+/** What every export writes: the tree and bodies without reference parts (mating bodies are never exported). */
+export function printable(doc: CadDoc, bodies: Body[]): { doc: CadDoc; bodies: Body[] } {
+  const ref = new Set(doc.parts.filter((p) => p.reference).map((p) => p.id));
+  if (!ref.size) return { doc, bodies };
+  return { doc: { ...doc, parts: doc.parts.filter((p) => !ref.has(p.id)) }, bodies: bodies.filter((b) => !ref.has(b.id)) };
+}
+
 /** Part colors by id, for the formats that carry them. */
 type Colors = Map<string, string>;
 const colorsOf = (doc?: CadDoc): Colors => new Map((doc?.parts ?? []).filter((p) => p.color).map((p) => [p.id, p.color!.toLowerCase()]));

@@ -10,7 +10,7 @@ import { type CadDoc, type Vec3, defaultOp, densityOf, instanceCount, parseRef, 
 import { type EditOp, allIds, didYouMean, findFeature, refProblem } from "./tree.ts";
 import { compareFacts, dependencies, resolve as resolveRef } from "./facts.ts";
 import { paramsOf, resolvedDoc } from "./params.ts";
-import { type Built, buildFor, buildWarnings, factsFor, snapshotOf } from "./built.ts";
+import { type Built, buildFor, buildWarnings, clashesOf, factsFor, gapsFor, interferenceOut, snapshotOf } from "./built.ts";
 import { printFacts, printWarnings } from "./plate.ts";
 
 /**
@@ -28,7 +28,7 @@ The contract (structural only, the design itself is yours):
 6. When one value drives several features (a wall thickness, a bolt size, a clearance), declare it once in "params" and use its name in those fields, so changing it is one edit that keeps them consistent; resolve says which params drive a feature or face.
 7. Edit only what's linked. Change the referenced features with edit_features, plus features that depend on them only when the change requires it, and leave everything else as it is. write_model replaces the whole tree: use it for a new model or when the person asks for a broad change.
 
-Workflow: get_model first. To change a model: start_edit (claims it for 10 minutes; the viewer shows your task and highlights the refs you name) → edit_features or write_model with the lock and the base_version it returned. Pass the lock to every call while you hold the claim, and release_edit if you stop without saving. A write is rejected if the tree is invalid (the error lists every problem) or someone saved after your base_version; nothing is applied in either case. Geometry warnings (a cut that empties a part, a feature the kernel couldn't build) come back with each save: fix the ones you didn't intend.
+Workflow: get_model first. To change a model: start_edit (claims it for 10 minutes; the viewer shows your task and highlights the refs you name) → edit_features or write_model with the lock and the base_version it returned. Pass the lock to every call while you hold the claim, and release_edit if you stop without saving. A write is rejected if the tree is invalid (the error lists every problem) or someone saved after your base_version; nothing is applied in either case. Geometry warnings (a cut that empties a part, a feature the kernel couldn't build) come back with each save: fix the ones you didn't intend. Parts that overlap come back as interference (the two parts, overlap volume and the faces involved) on every save and in get_model, reference:true parts (mating bodies, never exported) included; resolve on refs in two different parts adds the gap_mm between them.
 
 Comments: people pin comment threads to parts, features or faces, or to the whole model, in the viewer. get_model lists the open ones. Call resolve on a comment link (…?c=<id>): it returns the thread, what it's pinned to now (renames are followed), and the pinned ref's measured facts when the comment was made and now. When you've addressed one, reply with what you changed and resolve it with comment; if it needs the person's call, reply and leave it open. A write that removes something with an open comment warns you.
 
@@ -200,11 +200,12 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
   const saved = async (modelId: string, res: unknown, ev: ToolEvent, extra: Record<string, unknown> = {}) => {
     const r = res as CommitResult;
     const b = await buildFor(modelId, r.version, r.tree);
+    const clashes = await clashesOf(b);
     const orphans = r.orphaned.map(
       (o) =>
         `This write removed ${o.ref}, which has an open comment (${L.comment(modelId, o.threadId)}): "${o.excerpt}". If that was the fix, reply and resolve it with comment; otherwise put it back (or rename instead of removing) so the comment stays pinned.`,
     );
-    const warnings = [...orphans, ...r.warnings, ...buildWarnings(b), ...printWarnings(r.tree, b?.res ?? null)];
+    const warnings = [...orphans, ...r.warnings, ...buildWarnings(b, clashes), ...printWarnings(r.tree, b?.res ?? null)];
     ev.warnings = warnings.length;
     const ids = [...r.added, ...r.changed];
     return text({
@@ -218,6 +219,7 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
         ...(r.params?.length ? { params_changed: r.params } : {}),
       },
       warnings: warnings.length ? warnings : "none",
+      ...interferenceOut(clashes),
       ...(ids.length && b ? { touched: touched(r.tree, b, ids) } : {}),
       parts: partStats(r.tree, b),
       facts_source: b ? "kernel" : "none",
@@ -382,13 +384,15 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
       }
       const tree = state.tree as CadDoc;
       const b = await buildFor(id, state.version, tree);
-      const warnings = [...buildWarnings(b), ...printWarnings(tree, b?.res ?? null)];
+      const clashes = await clashesOf(b);
+      const warnings = [...buildWarnings(b, clashes), ...printWarnings(tree, b?.res ?? null)];
       ev.warnings = warnings.length;
       return text({
         model_link: L.model(id),
         name: a.name,
         version: state.version,
         warnings: warnings.length ? warnings : "none",
+        ...interferenceOut(clashes),
         parts: partStats(tree, b),
         next: "Share model_link with the person.",
       });
@@ -400,7 +404,7 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
     {
       title: "Get model",
       description:
-        "Read a model: its tree, a feature index (part, op, what each depends on and what depends on it), part measurements, build warnings, recent history, open comments and the model's notes. Call this before editing. Pass version to read an older tree (every version is kept).",
+        "Read a model: its tree, a feature index (part, op, what each depends on and what depends on it), part measurements, build warnings, interference between parts, recent history, open comments and the model's notes. Call this before editing. Pass version to read an older tree (every version is kept).",
       inputSchema: {
         link: Link,
         version: z.number().int().min(0).optional().describe("Read this older version instead of the current one"),
@@ -414,7 +418,8 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
       const t = (await stub.getTree(a.version)) as { version: number; tree: CadDoc };
       if (a.version !== undefined) ev.detail = "old_version";
       const b = await buildFor(modelId, t.version, t.tree);
-      const warnings = [...buildWarnings(b), ...printWarnings(t.tree, b?.res ?? null)];
+      const clashes = await clashesOf(b);
+      const warnings = [...buildWarnings(b, clashes), ...printWarnings(t.tree, b?.res ?? null)];
       const [page, open, notes] = await Promise.all([stub.listVersions({ limit: 10 }), stub.listThreads({ status: "open" }), stub.getNotes()]);
       const history = page.versions;
       const empty = t.tree.parts.length === 0;
@@ -432,6 +437,7 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
         features: featureIndex(t.tree, b),
         ...paramsOut(t.tree),
         warnings: warnings.length ? warnings : "none",
+        ...interferenceOut(clashes),
         history: history.map((h) => ({ version: h.version, summary: h.summary, by: h.by, at: iso(h.at) })),
         ...(open.length
           ? {
@@ -457,7 +463,7 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
     {
       title: "Resolve refs",
       description:
-        "Say exactly what a link's #refs point at. For each ref: whether it's live, renamed (and what it is now) or removed; the feature's JSON; measured facts from the built geometry (a face's area, normal, plane, bbox, which faces it meets; a feature's surviving faces and what it cuts into; a part's volume and size); what it depends on and what depends on it; and, with ?v=<n> in the link, whether it changed since the person looked. Call this before editing anything a person linked. A comment link returns the whole thread: what it's pinned to now (following renames), every reply, and the pinned ref's facts when the comment was made vs now.",
+        "Say exactly what a link's #refs point at. For each ref: whether it's live, renamed (and what it is now) or removed; the feature's JSON; measured facts from the built geometry (a face's area, normal, plane, bbox, which faces it meets; a feature's surviving faces and what it cuts into; a part's volume and size); what it depends on and what depends on it; with ?v=<n> in the link, whether it changed since the person looked; and with refs in two or more parts, gap_mm: the min distance between each pair in different parts. Call this before editing anything a person linked. A comment link returns the whole thread: what it's pinned to now (following renames), every reply, and the pinned ref's facts when the comment was made vs now.",
       inputSchema: {
         link: z.string().describe("Model link with #<ref>,<ref>…, or a comment link (…?c=<id>), e.g. <origin>/m/<model>?v=12#base.top,mount-holes:2"),
         refs: z.array(z.string()).max(50).optional().describe("Refs to resolve as well as (or instead of) the link's #fragment"),
@@ -483,6 +489,7 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
         changed === undefined ? {} : { changed_since_seen: changed === null ? `unknown (v${p.version} is older than the kept history)` : changed.includes(id) };
 
       const scope = new Set<string>();
+      const placed: { ref: string; part: string }[] = [];
       let misses = 0;
       const out = parsed.map(({ raw, ref }) => {
         if (!ref) {
@@ -522,6 +529,7 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
           return { ref: raw, status: "unknown", ...(now ? { now } : {}), message: facts.message };
         }
         scope.add(id);
+        placed.push({ ref: target, part: doc.parts.some((pt) => pt.id === id) ? id : findFeature(doc, id)!.part.id });
         return {
           ref: raw,
           status: now ? "renamed" : "ok",
@@ -534,11 +542,13 @@ function buildServer(env: Env, request: Request, ctx: ExecutionContext) {
       ev.warnings = misses;
       ev.detail = thread ? "comment" : misses ? "unknown_ref" : refs.some((r) => r.includes(".")) ? "face" : "feature";
       const extra = thread ? await commentOut(p.modelId, thread, state.version, doc) : {};
+      const gaps = await gapsFor(b, placed);
       return text({
         model: { name: state.name, link: L.model(p.modelId), version: state.version, status: state.status, ...(state.task ? { working_on: state.task } : {}) },
         ...(p.version !== undefined ? { seen_version: p.version } : {}),
         ...extra,
         refs: out,
+        ...(gaps.length ? { gap_mm: gaps } : {}),
         edit_scope: [...scope],
         facts_source: b ? "kernel" : "none",
         next: thread

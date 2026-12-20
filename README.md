@@ -96,7 +96,7 @@ Viewer (web/) ──► /api/models/:id/...  ──►  CadModel Durable Object 
 | M | Measure: every part's X/Y/Z, hole Ø and circular patterns' pitch circles; with a selection, only its dimensions (a selected circular pattern shows its pitch circle even outside Measure) |
 | U | Units for measurements: mm, inches, metres |
 | T | Light / dark |
-| E | Export menu, then 1–6: STL, 3MF, STEP (exact solids), GLB, OBJ, DXF (flat outline of the selected face or part, else every part) |
+| E | Export menu, then 1–7: STL, 3MF, STEP (exact solids), GLB, OBJ, DXF (flat outline of the selected face or part, else every part), Render (path-traces this view on WebGPU into a photoreal PNG; ↵ downloads it as it is, Esc closes) |
 | Shift+⌫ | Delete the model (restorable for 30 days) |
 | + / − | Zoom |
 | C | Comment mode; with a selection, comment on it; again to leave comment mode |

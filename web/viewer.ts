@@ -5,6 +5,8 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { type Body, disposeBody, toBody } from "./mesh";
 import { type ExportFormat, FORMATS, exportBodies } from "./export";
+import type { RenderJob } from "./render";
+import { openRender } from "./render-view";
 import { type Dim, DimLayer, type Unit, UNITS, boxDims, faceDims, formatLength, pitchCircle } from "./measure";
 import { Section } from "./section";
 import type { BuildReply, BuildRequest } from "./kernel-worker";
@@ -1293,6 +1295,10 @@ async function exportAs(id: ExportFormat["id"]) {
   const title = state?.name || "model";
   const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "model";
   const file = `${slug}-v${shownVersion}.${f.ext}`;
+  if (id === "png") {
+    if (split) return void toast("Leave compare (<kbd>Esc</kbd>) to render");
+    return openRender(renderJob(), file, () => $("#exportBtn").focus());
+  }
   let blob: Blob, note: string | undefined;
   try {
     if (id === "step") ({ blob, note } = await exactStep(doc, title));
@@ -1309,6 +1315,43 @@ async function exportAs(id: ExportFormat["id"]) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   toast(`Downloading ${escapeHtml(file)}${note ? ` (${escapeHtml(note)})` : ""}`, note ? 6000 : undefined);
+}
+/** The view as plain data for the path tracer: the visible area (between the panels) at up to 2x, same camera, every part. */
+function renderJob(): RenderJob {
+  const dpr = Math.min(devicePixelRatio, 2);
+  const w = Math.max(1, canvas.clientWidth - panelInset() - rightInset), h = Math.max(1, canvas.clientHeight);
+  const hex = (n: number) => `#${n.toString(16).padStart(6, "0")}`;
+  const meshes = bodies.map((b) => {
+    const g = b.mesh.geometry;
+    const ix = g.index?.array;
+    return {
+      position: g.attributes.position.array as Float32Array,
+      normal: g.attributes.normal.array as Float32Array,
+      index: ix ? Uint32Array.from(ix) : null, // a copy: the tracer reorders the index it gets, and this one backs picking
+      groups: g.groups.map((gr) => ({
+        start: gr.start, count: gr.count,
+        look: b.groupLooks[gr.materialIndex ?? 0] ?? { color: hex(pal().body), metalness: 0, roughness: 0.85 },
+      })),
+    };
+  });
+  const box = boxOfRefs(allRefs);
+  const center = box.getCenter(new THREE.Vector3());
+  const r = Math.max(box.getSize(new THREE.Vector3()).length() / 2, 10);
+  const bg = hex(pal().bg);
+  return {
+    width: Math.round(w * dpr), height: Math.round(h * dpr),
+    meshes,
+    camera: {
+      ortho: camera === ortho,
+      position: camera.position.toArray() as [number, number, number],
+      quaternion: camera.quaternion.toArray() as [number, number, number, number],
+      fov: persp.fov,
+      viewHeight: (ortho.top - ortho.bottom) / ortho.zoom,
+      near: camera.near, far: camera.far,
+    },
+    ground: { z: box.min.z - 0.01, center: [center.x, center.y], radius: r * 60, color: bg },
+    background: bg,
+  };
 }
 $("#exportBtn").addEventListener("click", () => (exportMenu.hidden ? openExportMenu() : closeExportMenu()));
 exportMenu.addEventListener("click", (e) => {

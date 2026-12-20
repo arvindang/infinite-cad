@@ -5,7 +5,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build:web": "esbuild web/viewer.ts web/home.ts web/kernel-worker.ts web/step-worker.ts --bundle --format=esm --target=es2022 --platform=browser --minify --external:node:* --outdir=public/js && cp node_modules/manifold-3d/manifold.wasm node_modules/replicad-opencascadejs/dist/replicad_single.wasm public/js/",
+    "build:web": "esbuild web/viewer.ts web/home.ts web/kernel-worker.ts web/step-worker.ts web/render.ts --bundle --format=esm --target=es2022 --platform=browser --minify --external:node:* --outdir=public/js && cp node_modules/manifold-3d/manifold.wasm node_modules/replicad-opencascadejs/dist/replicad_single.wasm public/js/",
     "dev": "wrangler dev --host localhost:8787",
     "deploy": "wrangler deploy",
     "typecheck": "tsc -p . && tsc -p web",
@@ -18,7 +18,8 @@
     "replicad": "^1.2.1",
     "replicad-opencascadejs": "^1.2.1",
     "three": "^0.187.0",
-    "three-mesh-bvh": "^0.9.18",
+    "three-gpu-pathtracer": "^0.0.30",
+    "three-mesh-bvh": "^0.10.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {

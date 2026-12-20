@@ -6,7 +6,7 @@ import type { Look } from "../src/appearance.ts";
 import type { Body } from "./mesh";
 
 export interface ExportFormat {
-  id: "stl" | "3mf" | "step" | "dxf" | "glb" | "obj";
+  id: "stl" | "3mf" | "step" | "dxf" | "glb" | "obj" | "png";
   label: string;
   ext: string;
   note: string;
@@ -19,9 +19,10 @@ export const FORMATS: ExportFormat[] = [
   { id: "glb", label: "GLB", ext: "glb", note: "Web, AR, Blender · materials, metres, Y up" },
   { id: "obj", label: "OBJ", ext: "obj", note: "Mesh tools · mm" },
   { id: "dxf", label: "DXF", ext: "dxf", note: "Laser, waterjet, router · flat face outline, mm" },
+  { id: "png", label: "Render", ext: "png", note: "Photoreal PNG of this view, uncut · path traced" },
 ];
 
-export async function exportBodies(fmt: Exclude<ExportFormat["id"], "dxf">, bodies: Body[], name: string): Promise<Blob> {
+export async function exportBodies(fmt: Exclude<ExportFormat["id"], "dxf" | "png">, bodies: Body[], name: string): Promise<Blob> {
   switch (fmt) {
     case "stl": return toStl(bodies);
     case "3mf": return to3mf(bodies);
